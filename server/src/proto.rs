@@ -1,7 +1,9 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use bytes::{BufMut, BytesMut};
 use data_encoding::BASE32_NOPAD;
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -279,6 +281,40 @@ impl Reassembler {
     }
 }
 
+/// Compress an IPv4 packet with zlib if it shrinks, prefixed with a 1-byte flag (0x00=raw, 0x01=zlib).
+pub fn compress_packet(pkt: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::with_capacity(pkt.len()), Compression::fast());
+    if enc.write_all(pkt).is_ok() {
+        if let Ok(compressed) = enc.finish() {
+            if compressed.len() < pkt.len() {
+                let mut out = Vec::with_capacity(1 + compressed.len());
+                out.push(0x01);
+                out.extend_from_slice(&compressed);
+                return out;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(1 + pkt.len());
+    out.push(0x00);
+    out.extend_from_slice(pkt);
+    out
+}
+
+/// Decompress a packet prefixed with 0x00 (raw) or 0x01 (zlib).
+pub fn decompress_packet(buf: &[u8]) -> Option<Vec<u8>> {
+    let (&flag, body) = buf.split_first()?;
+    match flag {
+        0x00 => Some(body.to_vec()),
+        0x01 => {
+            let mut dec = ZlibDecoder::new(body);
+            let mut out = Vec::with_capacity(body.len() * 2);
+            dec.read_to_end(&mut out).ok()?;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +351,19 @@ mod tests {
             out = reassembler.push(f);
         }
         assert_eq!(out.expect("reassembled"), original);
+    }
+
+    #[test]
+    fn compress_and_decompress_roundtrip() {
+        let repetitive = vec![b'A'; 500];
+        let packed = compress_packet(&repetitive);
+        assert_eq!(packed[0], 0x01);
+        assert!(packed.len() < 100);
+        assert_eq!(decompress_packet(&packed).unwrap(), repetitive);
+
+        let random_like: Vec<u8> = (0..32).map(|i| (i * 73 + 19) as u8).collect();
+        let packed_raw = compress_packet(&random_like);
+        assert_eq!(packed_raw[0], 0x00);
+        assert_eq!(decompress_packet(&packed_raw).unwrap(), random_like);
     }
 }

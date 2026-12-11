@@ -46,4 +46,13 @@ class TunnelProtoTest {
         val pt = TunnelCrypto.aeadDecrypt(keysB.c2sKey, TunnelCrypto.DIR_C2S, 1, aad, ct)
         assertArrayEquals("secret-ip".toByteArray(), pt)
     }
+
+    @Test
+    fun compressAndDecompressRoundtrip() {
+        val text = "GET /index.html HTTP/1.1\r\nHost: example.com\r\n".repeat(10).toByteArray()
+        val packed = TunnelProto.compressPacket(text)
+        assertEquals(0x01.toByte(), packed[0])
+        assertTrue(packed.size < text.size)
+        assertArrayEquals(text, TunnelProto.decompressPacket(packed))
+    }
 }

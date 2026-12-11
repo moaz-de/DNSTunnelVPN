@@ -7,8 +7,8 @@ use crate::crypto::{
 };
 use crate::dns::{DnsQuery, QTYPE_TXT};
 use crate::proto::{
-    decode_qname, decode_txt_payload, encode_txt_payload, fragment_packet, FrameType,
-    InnerSegment, Reassembler, TunnelFrame, PROTO_VERSION,
+    compress_packet, decode_qname, decompress_packet, encode_txt_payload, fragment_packet,
+    FrameType, InnerSegment, Reassembler, TunnelFrame, PROTO_VERSION,
 };
 use dashmap::DashMap;
 use std::collections::VecDeque;
@@ -105,7 +105,7 @@ async fn main() -> anyhow::Result<()> {
 
         let dev = tun::create_as_async(&config)?;
         let (mut tun_reader, mut tun_writer) = tokio::io::split(dev);
-        info!("TUN interface {} up at 10.66.0.1/24 (MTU 1280)", tun_name);
+        info!("TUN interface {} up at 10.66.0.1/24 (MTU 680)", tun_name);
 
         // Writer task: decrypted client IPv4 packets -> tun0
         tokio::spawn(async move {
@@ -132,7 +132,8 @@ async fn main() -> anyhow::Result<()> {
                             if let Some(sess) = state_tun.sessions.get(&sid).map(|v| v.clone()) {
                                 debug!("TUN->S2C: {}B for session {:08x}", n, sid);
                                 let pkt_id = sess.s2c_pkt_id.fetch_add(1, Ordering::Relaxed);
-                                let segs = fragment_packet(pkt_id, 0, pkt, MAX_DOWNSTREAM_FRAG);
+                                let packed = compress_packet(pkt);
+                                let segs = fragment_packet(pkt_id, 0, &packed, MAX_DOWNSTREAM_FRAG);
                                 let mut q = sess.downstream_q.lock().await;
                                 if q.len() < 256 {
                                     for s in segs {
@@ -354,12 +355,14 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::Sock
             if frame.frame_type == FrameType::Data {
                 if let Ok(seg) = InnerSegment::decode(&plaintext) {
                     let completed = sess.reassembler.lock().await.push(seg);
-                    if let Some(ip_pkt) = completed {
-                        // Validate IPv4 & anti-spoofing source IP
-                        if ip_pkt.len() >= 20 && (ip_pkt[0] >> 4) == 4 && ip_pkt[12..16] == sess.assigned_ip {
-                            debug!("C2S->TUN: {}B from {:08x}", ip_pkt.len(), sess.id);
-                            if let Some(tx) = &state.tun_tx {
-                                let _ = tx.try_send(ip_pkt);
+                    if let Some(packed_pkt) = completed {
+                        if let Some(ip_pkt) = decompress_packet(&packed_pkt) {
+                            // Validate IPv4 & anti-spoofing source IP
+                            if ip_pkt.len() >= 20 && (ip_pkt[0] >> 4) == 4 && ip_pkt[12..16] == sess.assigned_ip {
+                                debug!("C2S->TUN: {}B from {:08x}", ip_pkt.len(), sess.id);
+                                if let Some(tx) = &state.tun_tx {
+                                    let _ = tx.try_send(ip_pkt);
+                                }
                             }
                         }
                     }
@@ -424,7 +427,7 @@ mod tests {
     use super::*;
     use crate::crypto::{compute_init_tag, derive_session_keys};
     use crate::dns::{parse_txt_response, QCLASS_IN};
-    use crate::proto::encode_qname;
+    use crate::proto::{decode_txt_payload, encode_qname};
     use bytes::{BufMut, BytesMut};
     use rand::rngs::OsRng;
     use x25519_dalek::{EphemeralSecret, PublicKey};
@@ -497,7 +500,7 @@ mod tests {
             pkt_id: 1,
             frag_idx: 0,
             frag_total: 1,
-            data: fake_ipv4.clone(),
+            data: compress_packet(&fake_ipv4),
         };
         let mut data_frame = TunnelFrame {
             version: PROTO_VERSION,

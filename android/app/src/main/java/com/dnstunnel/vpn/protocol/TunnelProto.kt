@@ -1,7 +1,10 @@
 package com.dnstunnel.vpn.protocol
 
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.Base64
+import java.util.zip.Deflater
+import java.util.zip.Inflater
 
 object TunnelProto {
     const val VERSION: Byte = 0x01
@@ -185,6 +188,55 @@ object TunnelProto {
             Base64.getUrlDecoder().decode(txtBytes)
         } catch (_: IllegalArgumentException) {
             null
+        }
+    }
+
+    fun compressPacket(pkt: ByteArray): ByteArray {
+        val deflater = Deflater(Deflater.BEST_SPEED, false)
+        return try {
+            deflater.setInput(pkt)
+            deflater.finish()
+            val out = ByteArrayOutputStream(pkt.size)
+            val buf = ByteArray(256)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(buf)
+                if (n > 0) out.write(buf, 0, n) else break
+            }
+            val compressed = out.toByteArray()
+            if (compressed.size < pkt.size) {
+                byteArrayOf(0x01) + compressed
+            } else {
+                byteArrayOf(0x00) + pkt
+            }
+        } catch (_: Exception) {
+            byteArrayOf(0x00) + pkt
+        } finally {
+            deflater.end()
+        }
+    }
+
+    fun decompressPacket(buf: ByteArray): ByteArray? {
+        if (buf.isEmpty()) return null
+        return when (buf[0]) {
+            0x00.toByte() -> buf.copyOfRange(1, buf.size)
+            0x01.toByte() -> {
+                val inflater = Inflater(false)
+                try {
+                    inflater.setInput(buf, 1, buf.size - 1)
+                    val out = ByteArrayOutputStream(buf.size * 2)
+                    val tmp = ByteArray(512)
+                    while (!inflater.finished()) {
+                        val n = inflater.inflate(tmp)
+                        if (n > 0) out.write(tmp, 0, n) else if (inflater.needsInput() || inflater.needsDictionary()) break
+                    }
+                    out.toByteArray()
+                } catch (_: Exception) {
+                    null
+                } finally {
+                    inflater.end()
+                }
+            }
+            else -> null
         }
     }
 }

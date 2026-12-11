@@ -62,7 +62,7 @@ class DnsVpnService : VpnService() {
     private var vpnJob: Job? = null
     private var tunFd: ParcelFileDescriptor? = null
     private var udpSocket: DatagramSocket? = null
-    private var tcpSocket: Socket? = null
+    private val tcpPoolSockets = ArrayList<Socket>()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -89,65 +89,81 @@ class DnsVpnService : VpnService() {
             _status.value = VpnStatus.Connecting
             try {
                 val serverAddr = InetAddress.getByName(serverIp)
-                val tcpInRef = java.util.concurrent.atomic.AtomicReference<DataInputStream?>()
-                val tcpOutRef = java.util.concurrent.atomic.AtomicReference<DataOutputStream?>()
-                val tcpConnLock = Any()
+                val tcpPoolSize = if (useTcp) 4 else 1
 
-                @Volatile var currentTimeoutMs = 5000
+                class TcpSlot {
+                    val connLock = Any()
+                    val sendLock = Any()
+                    @Volatile var sock: Socket? = null
+                    @Volatile var inp: DataInputStream? = null
+                    @Volatile var out: DataOutputStream? = null
 
-                fun openTcpSocket() {
-                    synchronized(tcpConnLock) {
-                        try { tcpSocket?.close() } catch (_: Exception) {}
-                        val sock = Socket()
-                        sock.bind(null) // allocate native fd before VpnService.protect()
-                        if (!protect(sock)) {
-                            throw IllegalStateException("VpnService.protect() failed")
-                        }
-                        sock.tcpNoDelay = true
-                        sock.soTimeout = currentTimeoutMs
-                        sock.connect(InetSocketAddress(serverAddr, serverPort), 5000)
-                        tcpSocket = sock
-                        tcpInRef.set(DataInputStream(sock.getInputStream()))
-                        tcpOutRef.set(DataOutputStream(sock.getOutputStream()))
-                    }
-                }
-
-                val sendRaw: (ByteArray) -> Unit
-                val recvRaw: () -> ByteArray
-                val setTimeout: (Int) -> Unit
-
-                if (useTcp) {
-                    openTcpSocket()
-                    sendRaw = { data ->
-                        try {
-                            val out = tcpOutRef.get() ?: throw java.io.IOException("No TCP stream")
-                            out.writeShort(data.size)
-                            out.write(data)
-                            out.flush()
-                        } catch (e: java.io.IOException) {
-                            openTcpSocket()
-                            val out = tcpOutRef.get() ?: throw e
-                            out.writeShort(data.size)
-                            out.write(data)
-                            out.flush()
+                    fun open(timeoutMs: Int) {
+                        synchronized(connLock) {
+                            try { sock?.close() } catch (_: Exception) {}
+                            val s = Socket()
+                            s.bind(null) // allocate native fd before VpnService.protect()
+                            if (!protect(s)) {
+                                throw IllegalStateException("VpnService.protect() failed")
+                            }
+                            s.tcpNoDelay = true
+                            s.soTimeout = timeoutMs
+                            s.connect(InetSocketAddress(serverAddr, serverPort), 5000)
+                            sock = s
+                            synchronized(tcpPoolSockets) { tcpPoolSockets.add(s) }
+                            inp = DataInputStream(s.getInputStream())
+                            out = DataOutputStream(s.getOutputStream())
                         }
                     }
-                    recvRaw = {
-                        val inp = tcpInRef.get() ?: throw java.io.IOException("No TCP stream")
+
+                    fun send(data: ByteArray, timeoutMs: Int) {
+                        synchronized(sendLock) {
+                            try {
+                                val o = out ?: throw java.io.IOException("No TCP stream")
+                                o.writeShort(data.size)
+                                o.write(data)
+                                o.flush()
+                            } catch (e: java.io.IOException) {
+                                open(timeoutMs)
+                                val o = out ?: throw e
+                                o.writeShort(data.size)
+                                o.write(data)
+                                o.flush()
+                            }
+                        }
+                    }
+
+                    fun recv(timeoutMs: Int): ByteArray {
+                        val i = inp ?: throw java.io.IOException("No TCP stream")
                         try {
-                            val len = inp.readUnsignedShort()
+                            val len = i.readUnsignedShort()
                             val buf = ByteArray(len)
-                            inp.readFully(buf)
-                            buf
+                            i.readFully(buf)
+                            return buf
                         } catch (e: java.io.IOException) {
                             if (e is java.net.SocketTimeoutException) throw e
-                            openTcpSocket()
+                            open(timeoutMs)
                             throw e
                         }
                     }
+                }
+
+                val tcpPool = if (useTcp) List(tcpPoolSize) { TcpSlot() } else emptyList()
+                val poolIdx = AtomicInteger(0)
+                @Volatile var currentTimeoutMs = 5000
+
+                val sendRaw: (ByteArray) -> Unit
+                val setTimeout: (Int) -> Unit
+
+                if (useTcp) {
+                    tcpPool[0].open(5000)
+                    sendRaw = { data ->
+                        val idx = (poolIdx.getAndIncrement() and 0x7FFFFFFF) % tcpPoolSize
+                        tcpPool[idx].send(data, currentTimeoutMs)
+                    }
                     setTimeout = { ms ->
                         currentTimeoutMs = ms
-                        tcpSocket?.soTimeout = ms
+                        for (slot in tcpPool) slot.sock?.soTimeout = ms
                     }
                 } else {
                     val sock = DatagramSocket()
@@ -156,19 +172,13 @@ class DnsVpnService : VpnService() {
                     }
                     sock.soTimeout = 3000
                     udpSocket = sock
-                    val rBuf = ByteArray(2048)
-                    val rPkt = DatagramPacket(rBuf, rBuf.size)
                     sendRaw = { data ->
                         sock.send(DatagramPacket(data, data.size, serverAddr, serverPort))
-                    }
-                    recvRaw = {
-                        sock.receive(rPkt)
-                        rBuf.copyOf(rPkt.length)
                     }
                     setTimeout = { ms -> sock.soTimeout = ms }
                 }
 
-                // 1. Handshake (up to 3 attempts)
+                // 1. Handshake on slot 0 (up to 3 attempts)
                 val psk = pskStr.toByteArray(Charsets.UTF_8)
                 val eph = TunnelCrypto.generateEphemeral()
                 val nowSec = System.currentTimeMillis() / 1000L
@@ -191,9 +201,20 @@ class DnsVpnService : VpnService() {
                 for (attempt in 0 until 3) {
                     val qname = TunnelProto.encodeQname(initFrame.encode(), "h$attempt", domain)
                     val queryBytes = DnsCodec.buildTxtQuery(txId.getAndIncrement(), qname)
-                    sendRaw(queryBytes)
+                    if (useTcp) {
+                        tcpPool[0].send(queryBytes, 5000)
+                    } else {
+                        sendRaw(queryBytes)
+                    }
                     try {
-                        handshakeResp = recvRaw()
+                        handshakeResp = if (useTcp) {
+                            tcpPool[0].recv(5000)
+                        } else {
+                            val rBuf = ByteArray(2048)
+                            val rPkt = DatagramPacket(rBuf, rBuf.size)
+                            udpSocket!!.receive(rPkt)
+                            rBuf.copyOf(rPkt.length)
+                        }
                         break
                     } catch (_: java.net.SocketTimeoutException) {
                         if (attempt == 2) throw IllegalStateException("Handshake timed out (3 attempts)")
@@ -249,12 +270,10 @@ class DnsVpnService : VpnService() {
                 val inFlightPolls = AtomicInteger(0)
 
                 fun sendDns(frame: TunnelProto.TunnelFrame) {
-                    val nonce = Integer.toHexString(txId.get() and 0xFFFF)
+                    val nonce = Integer.toHexString(txId.getAndIncrement() and 0xFFFF)
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
                     val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
-                    synchronized(sendLock) {
-                        sendRaw(dnsReq)
-                    }
+                    sendRaw(dnsReq)
                 }
 
                 fun sendOnePoll() {
@@ -276,62 +295,96 @@ class DnsVpnService : VpnService() {
                     sendDns(pollFrame.copy(payload = ct))
                 }
 
-                // 3. Dedicated full-duplex DNS receiver coroutine (pipelined)
-                setTimeout(0) // non-blocking wait in dedicated receiver thread
-                val recvJob = launch {
-                    while (isActive) {
-                        val respData = try {
-                            recvRaw()
-                        } catch (_: Exception) {
-                            if (!isActive) break
-                            delay(50)
-                            continue
+                val reassemblerLock = Any()
+
+                fun handleIncomingDns(respData: ByteArray) {
+                    val txt = DnsCodec.parseTxtResponse(respData) ?: return
+                    val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: return
+                    val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: return
+                    val plain = TunnelCrypto.aeadDecrypt(
+                        keys.s2cKey,
+                        TunnelCrypto.DIR_S2C,
+                        downFrame.seq,
+                        downFrame.headerBytes(),
+                        downFrame.payload
+                    ) ?: return
+                    if (downFrame.frameType == TunnelProto.TYPE_POLL) {
+                        inFlightPolls.updateAndGet { maxOf(0, it - 1) }
+                    } else if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && plain.isNotEmpty()) {
+                        inFlightPolls.updateAndGet { maxOf(0, it - 1) }
+                        lastDataAtMs.set(System.currentTimeMillis())
+                        val seg = TunnelProto.InnerSegment.decode(plain) ?: return
+                        val packedPkt = synchronized(reassemblerLock) { reassembler.push(seg) }
+                        if (packedPkt != null) {
+                            val fullPkt = TunnelProto.decompressPacket(packedPkt) ?: return
+                            synchronized(tunOut) {
+                                tunOut.write(fullPkt)
+                            }
+                            bytesDown += fullPkt.size
+                            _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                         }
-                        val txt = DnsCodec.parseTxtResponse(respData) ?: continue
-                        val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: continue
-                        val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: continue
-                        val plain = TunnelCrypto.aeadDecrypt(
-                            keys.s2cKey,
-                            TunnelCrypto.DIR_S2C,
-                            downFrame.seq,
-                            downFrame.headerBytes(),
-                            downFrame.payload
-                        ) ?: continue
-                        if (downFrame.frameType == TunnelProto.TYPE_POLL) {
-                            inFlightPolls.updateAndGet { maxOf(0, it - 1) }
-                        } else if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && plain.isNotEmpty()) {
-                            inFlightPolls.updateAndGet { maxOf(0, it - 1) }
-                            lastDataAtMs.set(System.currentTimeMillis())
-                            val seg = TunnelProto.InnerSegment.decode(plain) ?: continue
-                            val fullPkt = reassembler.push(seg)
-                            if (fullPkt != null) {
-                                synchronized(tunOut) {
-                                    tunOut.write(fullPkt)
-                                }
-                                bytesDown += fullPkt.size
-                                _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
-                            }
-                            if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 4) {
-                                sendOnePoll()
-                            }
+                        if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 8) {
+                            sendOnePoll()
                         }
                     }
                 }
 
-                // 4. Windowed downstream long-poll coroutine (never floods resolver)
+                // 3. Open remaining TCP pool slots & launch receiver coroutines
+                setTimeout(0)
+                if (useTcp) {
+                    for (i in 1 until tcpPoolSize) {
+                        launch {
+                            try { tcpPool[i].open(0) } catch (_: Exception) {}
+                        }
+                    }
+                }
+                val recvJobs = if (useTcp) {
+                    tcpPool.map { slot ->
+                        launch {
+                            while (isActive) {
+                                val respData = try {
+                                    slot.recv(0)
+                                } catch (_: Exception) {
+                                    if (!isActive) break
+                                    delay(50)
+                                    continue
+                                }
+                                handleIncomingDns(respData)
+                            }
+                        }
+                    }
+                } else {
+                    listOf(launch {
+                        val rBuf = ByteArray(2048)
+                        val rPkt = DatagramPacket(rBuf, rBuf.size)
+                        while (isActive) {
+                            val respData = try {
+                                udpSocket!!.receive(rPkt)
+                                rBuf.copyOf(rPkt.length)
+                            } catch (_: Exception) {
+                                if (!isActive) break
+                                delay(50)
+                                continue
+                            }
+                            handleIncomingDns(respData)
+                        }
+                    })
+                }
+
+                // 4. Windowed downstream long-poll coroutine (multi-connection)
                 val pollJob = launch {
                     while (isActive) {
-                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2000L) 3 else 1
+                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2000L) 6 else 2
                         if (inFlightPolls.get() < maxInFlight) {
                             sendOnePoll()
-                            delay(20L)
+                            delay(10L)
                         } else {
-                            delay(30L)
+                            delay(25L)
                         }
                     }
                 }
 
-                // 5. Upstream TUN read loop (pipelined)
+                // 5. Upstream TUN read loop (compressed + pipelined across TCP pool)
                 val buf = ByteArray(2048)
                 while (isActive) {
                     val n = tunIn.read(buf)
@@ -341,8 +394,9 @@ class DnsVpnService : VpnService() {
                     bytesUp += n
                     _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
 
+                    val packed = TunnelProto.compressPacket(ipPkt)
                     val pid = pktIdGen.getAndIncrement().toShort()
-                    val frags = TunnelProto.fragmentPacket(pid, 0, ipPkt, 95)
+                    val frags = TunnelProto.fragmentPacket(pid, 0, packed, 95)
                     for ((idx, seg) in frags.withIndex()) {
                         val seq = c2sSeq.getAndIncrement()
                         val hdrFrame = TunnelProto.TunnelFrame(
@@ -359,11 +413,11 @@ class DnsVpnService : VpnService() {
                             seg.encode()
                         )
                         sendDns(hdrFrame.copy(payload = ct))
-                        if (idx > 0 && idx % 6 == 0) delay(2L)
+                        if (idx > 0 && idx % 8 == 0) delay(1L)
                     }
                 }
                 pollJob.cancel()
-                recvJob.cancel()
+                recvJobs.forEach { it.cancel() }
             } catch (e: Exception) {
                 if (isActive) {
                     _status.value = VpnStatus.Error(e.message ?: "Connection failed")
@@ -377,8 +431,12 @@ class DnsVpnService : VpnService() {
         vpnJob = null
         try { udpSocket?.close() } catch (_: Exception) {}
         udpSocket = null
-        try { tcpSocket?.close() } catch (_: Exception) {}
-        tcpSocket = null
+        synchronized(tcpPoolSockets) {
+            for (s in tcpPoolSockets) {
+                try { s.close() } catch (_: Exception) {}
+            }
+            tcpPoolSockets.clear()
+        }
         try { tunFd?.close() } catch (_: Exception) {}
         tunFd = null
         _status.value = VpnStatus.Disconnected
