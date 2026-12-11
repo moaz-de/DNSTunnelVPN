@@ -85,7 +85,7 @@ class DnsVpnService : VpnService() {
                 if (!protect(sock)) {
                     throw IllegalStateException("VpnService.protect() failed")
                 }
-                sock.soTimeout = 1500
+                sock.soTimeout = 5000
                 val serverAddr = InetAddress.getByName(serverIp)
                 sock.connect(serverAddr, serverPort)
                 udpSocket = sock
