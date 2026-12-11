@@ -9,7 +9,7 @@ import java.util.zip.Inflater
 object TunnelProto {
     const val VERSION: Byte = 0x01
     const val HEADER_LEN: Int = 10
-    const val INNER_HDR_LEN: Int = 8
+    const val INNER_HDR_LEN: Int = 16
 
     const val TYPE_HANDSHAKE_INIT: Byte = 0x01
     const val TYPE_HANDSHAKE_RESP: Byte = 0x02
@@ -59,8 +59,27 @@ object TunnelProto {
         }
     }
 
+    data class PollAck(val ackSeq: Int, val ackBits: Int) {
+        fun encode(): ByteArray {
+            val buf = ByteBuffer.allocate(8)
+            buf.putInt(ackSeq)
+            buf.putInt(ackBits)
+            return buf.array()
+        }
+
+        companion object {
+            fun decode(buf: ByteArray): PollAck? {
+                if (buf.size < 8) return null
+                val bb = ByteBuffer.wrap(buf)
+                return PollAck(bb.getInt(), bb.getInt())
+            }
+        }
+    }
+
     data class InnerSegment(
+        val dataSeq: Int,
         val ackSeq: Int,
+        val ackBits: Int,
         val pktId: Short,
         val fragIdx: Byte,
         val fragTotal: Byte,
@@ -68,7 +87,9 @@ object TunnelProto {
     ) {
         fun encode(): ByteArray {
             val buf = ByteBuffer.allocate(INNER_HDR_LEN + data.size)
+            buf.putInt(dataSeq)
             buf.putInt(ackSeq)
+            buf.putInt(ackBits)
             buf.putShort(pktId)
             buf.put(fragIdx)
             buf.put(fragTotal)
@@ -80,7 +101,9 @@ object TunnelProto {
             fun decode(buf: ByteArray): InnerSegment? {
                 if (buf.size < INNER_HDR_LEN) return null
                 val bb = ByteBuffer.wrap(buf)
+                val dataSeq = bb.getInt()
                 val ackSeq = bb.getInt()
+                val ackBits = bb.getInt()
                 val pktId = bb.getShort()
                 val fragIdx = bb.get()
                 val fragTotal = bb.get()
@@ -88,12 +111,33 @@ object TunnelProto {
                 val idxInt = fragIdx.toInt() and 0xFF
                 if (totalInt == 0 || idxInt >= totalInt) return null
                 val data = buf.copyOfRange(INNER_HDR_LEN, buf.size)
-                return InnerSegment(ackSeq, pktId, fragIdx, fragTotal, data)
+                return InnerSegment(dataSeq, ackSeq, ackBits, pktId, fragIdx, fragTotal, data)
             }
         }
     }
 
-    fun fragmentPacket(pktId: Short, ackSeq: Int, packet: ByteArray, maxFragData: Int): List<InnerSegment> {
+    class RxAckTracker {
+        var cumAck: Int = 0
+            private set
+        var sackBits: Int = 0
+            private set
+
+        fun markReceived(seq: Int): Boolean {
+            if (seq <= 0 || seq <= cumAck) return false
+            val diff = seq - cumAck
+            if (diff > 32) return false
+            val bit = 1 shl (diff - 1)
+            if ((sackBits and bit) != 0) return false
+            sackBits = sackBits or bit
+            while ((sackBits and 1) != 0) {
+                cumAck++
+                sackBits = sackBits ushr 1
+            }
+            return true
+        }
+    }
+
+    fun fragmentPacket(pktId: Short, packet: ByteArray, maxFragData: Int): List<InnerSegment> {
         if (packet.isEmpty()) return emptyList()
         val total = ((packet.size + maxFragData - 1) / maxFragData)
         val out = ArrayList<InnerSegment>(total)
@@ -103,7 +147,9 @@ object TunnelProto {
             val end = minOf(offset + maxFragData, packet.size)
             out.add(
                 InnerSegment(
-                    ackSeq = ackSeq,
+                    dataSeq = 0,
+                    ackSeq = 0,
+                    ackBits = 0,
                     pktId = pktId,
                     fragIdx = idx.toByte(),
                     fragTotal = total.toByte(),

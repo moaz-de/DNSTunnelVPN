@@ -159,13 +159,40 @@ pub fn decode_txt_payload(txt_bytes: &[u8]) -> Result<Vec<u8>, ProtoError> {
         .map_err(|_| ProtoError::Base64Error)
 }
 
-/// Inner decrypted data payload header (8 bytes):
-/// `[ack_seq: u32][pkt_id: u16][frag_idx: u8][frag_total: u8][data...]`
-pub const INNER_HDR_LEN: usize = 8;
+/// Inner decrypted data payload header (16 bytes):
+/// `[data_seq: u32][ack_seq: u32][ack_bits: u32][pkt_id: u16][frag_idx: u8][frag_total: u8][data...]`
+pub const INNER_HDR_LEN: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct PollAck {
+    pub ack_seq: u32,
+    pub ack_bits: u32,
+}
+
+impl PollAck {
+    pub fn encode(&self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&self.ack_seq.to_be_bytes());
+        out[4..8].copy_from_slice(&self.ack_bits.to_be_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < 8 {
+            return None;
+        }
+        Some(Self {
+            ack_seq: u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            ack_bits: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct InnerSegment {
+    pub data_seq: u32,
     pub ack_seq: u32,
+    pub ack_bits: u32,
     pub pkt_id: u16,
     pub frag_idx: u8,
     pub frag_total: u8,
@@ -175,7 +202,9 @@ pub struct InnerSegment {
 impl InnerSegment {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = BytesMut::with_capacity(INNER_HDR_LEN + self.data.len());
+        out.put_u32(self.data_seq);
         out.put_u32(self.ack_seq);
+        out.put_u32(self.ack_bits);
         out.put_u16(self.pkt_id);
         out.put_u8(self.frag_idx);
         out.put_u8(self.frag_total);
@@ -187,15 +216,19 @@ impl InnerSegment {
         if buf.len() < INNER_HDR_LEN {
             return Err(ProtoError::Truncated);
         }
-        let ack_seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-        let pkt_id = u16::from_be_bytes([buf[4], buf[5]]);
-        let frag_idx = buf[6];
-        let frag_total = buf[7];
+        let data_seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let ack_seq = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let ack_bits = u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let pkt_id = u16::from_be_bytes([buf[12], buf[13]]);
+        let frag_idx = buf[14];
+        let frag_total = buf[15];
         if frag_total == 0 || frag_idx >= frag_total {
             return Err(ProtoError::InvalidFragment);
         }
         Ok(Self {
+            data_seq,
             ack_seq,
+            ack_bits,
             pkt_id,
             frag_idx,
             frag_total,
@@ -204,8 +237,44 @@ impl InnerSegment {
     }
 }
 
+/// Tracks received `data_seq` values (1..N) to produce `(cum_ack, sack_bits)` and deduplicate retransmissions.
+pub struct RxAckTracker {
+    pub cum_ack: u32,
+    pub sack_bits: u32,
+}
+
+impl RxAckTracker {
+    pub fn new() -> Self {
+        Self {
+            cum_ack: 0,
+            sack_bits: 0,
+        }
+    }
+
+    /// Returns `true` if `seq` is new and should be delivered, `false` if duplicate/too old.
+    pub fn mark_received(&mut self, seq: u32) -> bool {
+        if seq == 0 || seq <= self.cum_ack {
+            return false;
+        }
+        let diff = seq - self.cum_ack;
+        if diff > 32 {
+            return false;
+        }
+        let bit = 1u32 << (diff - 1);
+        if (self.sack_bits & bit) != 0 {
+            return false;
+        }
+        self.sack_bits |= bit;
+        while (self.sack_bits & 1) != 0 {
+            self.cum_ack += 1;
+            self.sack_bits >>= 1;
+        }
+        true
+    }
+}
+
 /// Fragment a raw IPv4 packet into `InnerSegment`s of at most `max_frag_data` bytes each.
-pub fn fragment_packet(pkt_id: u16, ack_seq: u32, packet: &[u8], max_frag_data: usize) -> Vec<InnerSegment> {
+pub fn fragment_packet(pkt_id: u16, packet: &[u8], max_frag_data: usize) -> Vec<InnerSegment> {
     if packet.is_empty() {
         return vec![];
     }
@@ -215,7 +284,9 @@ pub fn fragment_packet(pkt_id: u16, ack_seq: u32, packet: &[u8], max_frag_data: 
         .into_iter()
         .enumerate()
         .map(|(i, c)| InnerSegment {
-            ack_seq,
+            data_seq: 0,
+            ack_seq: 0,
+            ack_bits: 0,
             pkt_id,
             frag_idx: i as u8,
             frag_total: total,
@@ -341,7 +412,7 @@ mod tests {
     #[test]
     fn fragmentation_and_reassembly() {
         let original: Vec<u8> = (0..1280).map(|i| (i % 251) as u8).collect();
-        let frags = fragment_packet(7, 99, &original, 80);
+        let frags = fragment_packet(7, &original, 80);
         assert_eq!(frags.len(), 16);
 
         let mut reassembler = Reassembler::new();
@@ -351,6 +422,18 @@ mod tests {
             out = reassembler.push(f);
         }
         assert_eq!(out.expect("reassembled"), original);
+    }
+
+    #[test]
+    fn rx_ack_tracker_selective_ack() {
+        let mut rx = RxAckTracker::new();
+        assert!(rx.mark_received(1));
+        assert_eq!((rx.cum_ack, rx.sack_bits), (1, 0));
+        assert!(rx.mark_received(3)); // out of order
+        assert_eq!((rx.cum_ack, rx.sack_bits), (1, 0b10));
+        assert!(!rx.mark_received(3)); // duplicate
+        assert!(rx.mark_received(2)); // fills gap -> advances to 3!
+        assert_eq!((rx.cum_ack, rx.sack_bits), (3, 0));
     }
 
     #[test]

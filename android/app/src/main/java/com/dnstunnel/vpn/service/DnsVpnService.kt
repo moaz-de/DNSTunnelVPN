@@ -31,6 +31,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.TreeMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -97,12 +98,14 @@ class DnsVpnService : VpnService() {
                 class TcpSlot {
                     val connLock = Any()
                     val sendLock = Any()
+                    @Volatile var connEpoch = 0
                     @Volatile var sock: Socket? = null
                     @Volatile var inp: DataInputStream? = null
                     @Volatile var out: DataOutputStream? = null
 
-                    fun open(timeoutMs: Int) {
+                    fun open(timeoutMs: Int, expectedEpoch: Int = -1) {
                         synchronized(connLock) {
+                            if (expectedEpoch != -1 && connEpoch != expectedEpoch) return
                             try { sock?.close() } catch (_: Exception) {}
                             val s = Socket()
                             s.bind(null) // allocate native fd before VpnService.protect()
@@ -116,18 +119,20 @@ class DnsVpnService : VpnService() {
                             synchronized(tcpPoolSockets) { tcpPoolSockets.add(s) }
                             inp = DataInputStream(s.getInputStream())
                             out = DataOutputStream(s.getOutputStream())
+                            connEpoch++
                         }
                     }
 
                     fun send(data: ByteArray, timeoutMs: Int) {
                         synchronized(sendLock) {
+                            val epoch = connEpoch
                             try {
                                 val o = out ?: throw java.io.IOException("No TCP stream")
                                 o.writeShort(data.size)
                                 o.write(data)
                                 o.flush()
                             } catch (e: java.io.IOException) {
-                                open(timeoutMs)
+                                open(timeoutMs, epoch)
                                 val o = out ?: throw e
                                 o.writeShort(data.size)
                                 o.write(data)
@@ -137,6 +142,7 @@ class DnsVpnService : VpnService() {
                     }
 
                     fun recv(timeoutMs: Int): ByteArray {
+                        val epoch = connEpoch
                         val i = inp ?: throw java.io.IOException("No TCP stream")
                         try {
                             val len = i.readUnsignedShort()
@@ -145,7 +151,7 @@ class DnsVpnService : VpnService() {
                             return buf
                         } catch (e: java.io.IOException) {
                             if (e is java.net.SocketTimeoutException) throw e
-                            open(timeoutMs)
+                            open(timeoutMs, epoch)
                             throw e
                         }
                     }
@@ -294,8 +300,53 @@ class DnsVpnService : VpnService() {
                     }
                 }
 
+                val s2cRxAck = TunnelProto.RxAckTracker()
+                val rxAckLock = Any()
+                val c2sDataSeq = AtomicInteger(1)
+                val unackedC2s = TreeMap<Int, Pair<Long, TunnelProto.InnerSegment>>()
+                val unackedLock = Any()
+
+                fun applyC2sAck(ackSeq: Int, ackBits: Int) {
+                    synchronized(unackedLock) {
+                        val it = unackedC2s.keys.iterator()
+                        while (it.hasNext()) {
+                            val k = it.next()
+                            if (k <= ackSeq) {
+                                it.remove()
+                            } else {
+                                val diff = k - ackSeq
+                                if (diff in 1..32 && (ackBits and (1 shl (diff - 1))) != 0) {
+                                    it.remove()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                fun sendDataSegment(seg: TunnelProto.InnerSegment) {
+                    val (ackSeq, ackBits) = synchronized(rxAckLock) { s2cRxAck.cumAck to s2cRxAck.sackBits }
+                    val updatedSeg = seg.copy(ackSeq = ackSeq, ackBits = ackBits)
+                    val seq = c2sSeq.getAndIncrement()
+                    val hdrFrame = TunnelProto.TunnelFrame(
+                        frameType = TunnelProto.TYPE_DATA,
+                        sessionId = sessionId,
+                        seq = seq,
+                        payload = ByteArray(0)
+                    )
+                    val ct = TunnelCrypto.aeadEncrypt(
+                        keys.c2sKey,
+                        TunnelCrypto.DIR_C2S,
+                        seq,
+                        hdrFrame.headerBytes(),
+                        updatedSeg.encode()
+                    )
+                    sendDns(hdrFrame.copy(payload = ct))
+                }
+
                 fun sendOnePoll() {
                     val seq = c2sSeq.getAndIncrement()
+                    val (ackSeq, ackBits) = synchronized(rxAckLock) { s2cRxAck.cumAck to s2cRxAck.sackBits }
+                    val pollPayload = TunnelProto.PollAck(ackSeq, ackBits).encode()
                     val pollFrame = TunnelProto.TunnelFrame(
                         frameType = TunnelProto.TYPE_POLL,
                         sessionId = sessionId,
@@ -307,7 +358,7 @@ class DnsVpnService : VpnService() {
                         TunnelCrypto.DIR_C2S,
                         seq,
                         pollFrame.headerBytes(),
-                        ByteArray(0)
+                        pollPayload
                     )
                     pendingPollTimes.add(System.currentTimeMillis())
                     sendDns(pollFrame.copy(payload = ct))
@@ -328,18 +379,23 @@ class DnsVpnService : VpnService() {
                     ) ?: return
                     if (downFrame.frameType == TunnelProto.TYPE_POLL) {
                         pendingPollTimes.poll()
+                        TunnelProto.PollAck.decode(plain)?.let { applyC2sAck(it.ackSeq, it.ackBits) }
                     } else if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && plain.isNotEmpty()) {
                         pendingPollTimes.poll()
                         lastDataAtMs.set(System.currentTimeMillis())
                         val seg = TunnelProto.InnerSegment.decode(plain) ?: return
-                        val packedPkt = synchronized(reassemblerLock) { reassembler.push(seg) }
-                        if (packedPkt != null) {
-                            val fullPkt = TunnelProto.decompressPacket(packedPkt) ?: return
-                            synchronized(tunOut) {
-                                tunOut.write(fullPkt)
+                        applyC2sAck(seg.ackSeq, seg.ackBits)
+                        val isNew = if (seg.dataSeq <= 0) true else synchronized(rxAckLock) { s2cRxAck.markReceived(seg.dataSeq) }
+                        if (isNew) {
+                            val packedPkt = synchronized(reassemblerLock) { reassembler.push(seg) }
+                            if (packedPkt != null) {
+                                val fullPkt = TunnelProto.decompressPacket(packedPkt) ?: return
+                                synchronized(tunOut) {
+                                    tunOut.write(fullPkt)
+                                }
+                                bytesDown += fullPkt.size
+                                _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                             }
-                            bytesDown += fullPkt.size
-                            _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                         }
                         if ((downFrame.frameType == TunnelProto.TYPE_DATA_MORE || directFast) && activePollCount() < 8) {
                             sendOnePoll()
@@ -414,9 +470,33 @@ class DnsVpnService : VpnService() {
                     }
                 }
 
-                // 5. Upstream TUN read loop (compressed + pipelined)
+                // 4b. Selective-Repeat ARQ retransmission loop for unacked C2S fragments
+                val arqJob = launch {
+                    if (directFast) return@launch
+                    while (isActive) {
+                        val toResend = ArrayList<TunnelProto.InnerSegment>()
+                        val now = System.currentTimeMillis()
+                        synchronized(unackedLock) {
+                            val highest = unackedC2s.keys.lastOrNull() ?: 0
+                            for ((k, entry) in unackedC2s) {
+                                val age = now - entry.first
+                                if (age >= 350L || (highest > k + 2 && age >= 120L)) {
+                                    toResend.add(entry.second)
+                                    unackedC2s[k] = now to entry.second
+                                    if (toResend.size >= 4) break
+                                }
+                            }
+                        }
+                        for (seg in toResend) {
+                            sendDataSegment(seg)
+                        }
+                        delay(60L)
+                    }
+                }
+
+                // 5. Upstream TUN read loop (compressed + ARQ + pipelined)
                 val buf = ByteArray(2048)
-                val maxFrag = if (directFast) 1400 else 64
+                val maxFrag = if (directFast) 1400 else 96
                 while (isActive) {
                     val n = tunIn.read(buf)
                     if (n <= 0) continue
@@ -427,26 +507,22 @@ class DnsVpnService : VpnService() {
 
                     val packed = TunnelProto.compressPacket(ipPkt)
                     val pid = pktIdGen.getAndIncrement().toShort()
-                    val frags = TunnelProto.fragmentPacket(pid, 0, packed, maxFrag)
-                    for ((idx, seg) in frags.withIndex()) {
-                        val seq = c2sSeq.getAndIncrement()
-                        val hdrFrame = TunnelProto.TunnelFrame(
-                            frameType = TunnelProto.TYPE_DATA,
-                            sessionId = sessionId,
-                            seq = seq,
-                            payload = ByteArray(0)
-                        )
-                        val ct = TunnelCrypto.aeadEncrypt(
-                            keys.c2sKey,
-                            TunnelCrypto.DIR_C2S,
-                            seq,
-                            hdrFrame.headerBytes(),
-                            seg.encode()
-                        )
-                        sendDns(hdrFrame.copy(payload = ct))
-                        if (idx > 0 && idx % 8 == 0) delay(1L)
+                    val frags = TunnelProto.fragmentPacket(pid, packed, maxFrag)
+                    for ((idx, baseSeg) in frags.withIndex()) {
+                        val dseq = c2sDataSeq.getAndIncrement()
+                        val seg = baseSeg.copy(dataSeq = dseq)
+                        if (!directFast) {
+                            synchronized(unackedLock) {
+                                if (unackedC2s.size < 32) {
+                                    unackedC2s[dseq] = System.currentTimeMillis() to seg
+                                }
+                            }
+                        }
+                        sendDataSegment(seg)
+                        if (idx > 0 && idx % 6 == 0) delay(2L)
                     }
                 }
+                arqJob.cancel()
                 pollJob.cancel()
                 recvJobs.forEach { it.cancel() }
             } catch (e: Exception) {

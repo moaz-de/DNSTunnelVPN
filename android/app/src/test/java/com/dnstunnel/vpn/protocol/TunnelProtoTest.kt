@@ -22,7 +22,7 @@ class TunnelProtoTest {
     @Test
     fun fragmentAndReassemble() {
         val data = ByteArray(1000) { (it % 251).toByte() }
-        val frags = TunnelProto.fragmentPacket(1, 0, data, 60)
+        val frags = TunnelProto.fragmentPacket(1, data, 60)
         assertEquals(17, frags.size)
         val reassembler = TunnelProto.Reassembler()
         var result: ByteArray? = null
@@ -30,6 +30,21 @@ class TunnelProtoTest {
             result = reassembler.push(f)
         }
         assertArrayEquals(data, result)
+    }
+
+    @Test
+    fun rxAckTrackerSelectiveAck() {
+        val rx = TunnelProto.RxAckTracker()
+        assertTrue(rx.markReceived(1))
+        assertEquals(1, rx.cumAck)
+        assertEquals(0, rx.sackBits)
+        assertTrue(rx.markReceived(3))
+        assertEquals(1, rx.cumAck)
+        assertEquals(0b10, rx.sackBits)
+        assertFalse(rx.markReceived(3))
+        assertTrue(rx.markReceived(2))
+        assertEquals(3, rx.cumAck)
+        assertEquals(0, rx.sackBits)
     }
 
     @Test

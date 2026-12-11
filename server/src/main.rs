@@ -8,10 +8,10 @@ use crate::crypto::{
 use crate::dns::{DnsQuery, QTYPE_TXT};
 use crate::proto::{
     compress_packet, decode_qname, decompress_packet, encode_txt_payload, fragment_packet,
-    FrameType, InnerSegment, Reassembler, TunnelFrame, PROTO_VERSION,
+    FrameType, InnerSegment, PollAck, Reassembler, RxAckTracker, TunnelFrame, PROTO_VERSION,
 };
 use dashmap::DashMap;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 
-const MAX_DOWNSTREAM_FRAG: usize = 300;
+const MAX_DOWNSTREAM_FRAG: usize = 600;
+const ARQ_RTO: Duration = Duration::from_millis(350);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct DirectPush {
@@ -35,12 +36,53 @@ struct Session {
     keys: SessionKeys,
     replay: Mutex<ReplayWindow>,
     reassembler: Mutex<Reassembler>,
+    c2s_rx_ack: Mutex<RxAckTracker>,
     downstream_q: Mutex<VecDeque<InnerSegment>>,
+    unacked_s2c: Mutex<BTreeMap<u32, (Instant, InnerSegment)>>,
     downstream_notify: Notify,
     push_state: Mutex<Option<DirectPush>>,
     s2c_seq: AtomicU32,
+    s2c_data_seq: AtomicU32,
     s2c_pkt_id: AtomicU16,
     last_seen: Mutex<Instant>,
+}
+
+fn apply_s2c_ack(unacked: &mut BTreeMap<u32, (Instant, InnerSegment)>, ack_seq: u32, ack_bits: u32) {
+    unacked.retain(|&seq, _| {
+        if seq <= ack_seq {
+            return false;
+        }
+        let diff = seq - ack_seq;
+        if diff <= 32 && (ack_bits & (1u32 << (diff - 1))) != 0 {
+            return false;
+        }
+        true
+    });
+}
+
+fn pop_or_retransmit(
+    q: &mut VecDeque<InnerSegment>,
+    unacked: &mut BTreeMap<u32, (Instant, InnerSegment)>,
+) -> (Option<InnerSegment>, bool) {
+    let now = Instant::now();
+    // Fast-retransmit or RTO-retransmit oldest timed-out unacked segment
+    if let Some((&seq, (sent_at, seg))) = unacked.iter().next() {
+        let highest_unacked = *unacked.keys().next_back().unwrap_or(&seq);
+        if now.duration_since(*sent_at) >= ARQ_RTO || (highest_unacked > seq + 2 && now.duration_since(*sent_at) >= Duration::from_millis(120)) {
+            let seg_clone = seg.clone();
+            if let Some(entry) = unacked.get_mut(&seq) {
+                entry.0 = now;
+            }
+            return (Some(seg_clone), !q.is_empty());
+        }
+    }
+    if unacked.len() < 28 {
+        if let Some(seg) = q.pop_front() {
+            unacked.insert(seg.data_seq, (now, seg.clone()));
+            return (Some(seg), !q.is_empty());
+        }
+    }
+    (None, false)
 }
 
 struct ServerState {
@@ -149,8 +191,15 @@ async fn main() -> anyhow::Result<()> {
                                     }
                                 };
                                 if let Some((ptx, (qid, qname_raw))) = ticket_opt {
+                                    let dseq = sess.s2c_data_seq.fetch_add(1, Ordering::Relaxed);
+                                    let (ack_seq, ack_bits) = {
+                                        let rx = sess.c2s_rx_ack.lock().await;
+                                        (rx.cum_ack, rx.sack_bits)
+                                    };
                                     let seg = InnerSegment {
-                                        ack_seq: 0,
+                                        data_seq: dseq,
+                                        ack_seq,
+                                        ack_bits,
                                         pkt_id,
                                         frag_idx: 0,
                                         frag_total: 1,
@@ -191,9 +240,12 @@ async fn main() -> anyhow::Result<()> {
                                         }
                                     }
                                 }
-                                let segs = fragment_packet(pkt_id, 0, &packed, MAX_DOWNSTREAM_FRAG);
+                                let mut segs = fragment_packet(pkt_id, &packed, MAX_DOWNSTREAM_FRAG);
                                 let mut q = sess.downstream_q.lock().await;
                                 if q.len() < 256 {
+                                    for s in segs.iter_mut() {
+                                        s.data_seq = sess.s2c_data_seq.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     for s in segs {
                                         q.push_back(s);
                                         sess.downstream_notify.notify_one();
@@ -392,10 +444,13 @@ async fn handle_dns_packet_with_push(
                         keys,
                         replay: Mutex::new(ReplayWindow::new()),
                         reassembler: Mutex::new(Reassembler::new()),
+                        c2s_rx_ack: Mutex::new(RxAckTracker::new()),
                         downstream_q: Mutex::new(VecDeque::new()),
+                        unacked_s2c: Mutex::new(BTreeMap::new()),
                         downstream_notify: Notify::new(),
                         push_state: Mutex::new(None),
                         s2c_seq: AtomicU32::new(1),
+                        s2c_data_seq: AtomicU32::new(1),
                         s2c_pkt_id: AtomicU16::new(1),
                         last_seen: Mutex::new(Instant::now()),
                     });
@@ -442,19 +497,33 @@ async fn handle_dns_packet_with_push(
 
             if frame.frame_type == FrameType::Data {
                 if let Ok(seg) = InnerSegment::decode(&plaintext) {
-                    let completed = sess.reassembler.lock().await.push(seg);
-                    if let Some(packed_pkt) = completed {
-                        if let Some(ip_pkt) = decompress_packet(&packed_pkt) {
-                            // Validate IPv4 & anti-spoofing source IP
-                            if ip_pkt.len() >= 20 && (ip_pkt[0] >> 4) == 4 && ip_pkt[12..16] == sess.assigned_ip {
-                                debug!("C2S->TUN: {}B from {:08x}", ip_pkt.len(), sess.id);
-                                if let Some(tx) = &state.tun_tx {
-                                    let _ = tx.try_send(ip_pkt);
+                    {
+                        let mut unacked = sess.unacked_s2c.lock().await;
+                        apply_s2c_ack(&mut unacked, seg.ack_seq, seg.ack_bits);
+                    }
+                    let is_new = if seg.data_seq == 0 {
+                        true
+                    } else {
+                        sess.c2s_rx_ack.lock().await.mark_received(seg.data_seq)
+                    };
+                    if is_new {
+                        let completed = sess.reassembler.lock().await.push(seg);
+                        if let Some(packed_pkt) = completed {
+                            if let Some(ip_pkt) = decompress_packet(&packed_pkt) {
+                                // Validate IPv4 & anti-spoofing source IP
+                                if ip_pkt.len() >= 20 && (ip_pkt[0] >> 4) == 4 && ip_pkt[12..16] == sess.assigned_ip {
+                                    debug!("C2S->TUN: {}B from {:08x}", ip_pkt.len(), sess.id);
+                                    if let Some(tx) = &state.tun_tx {
+                                        let _ = tx.try_send(ip_pkt);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            } else if let Some(pack) = PollAck::decode(&plaintext) {
+                let mut unacked = sess.unacked_s2c.lock().await;
+                apply_s2c_ack(&mut unacked, pack.ack_seq, pack.ack_bits);
             }
 
             if is_opt_direct {
@@ -475,7 +544,12 @@ async fn handle_dns_packet_with_push(
                     return None;
                 }
                 // Fall through with queued_seg to reply immediately using query.id
-                let seg = queued_seg.unwrap();
+                let mut seg = queued_seg.unwrap();
+                {
+                    let rx = sess.c2s_rx_ack.lock().await;
+                    seg.ack_seq = rx.cum_ack;
+                    seg.ack_bits = rx.sack_bits;
+                }
                 let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
                 let mut resp_frame = TunnelFrame {
                     version: PROTO_VERSION,
@@ -492,27 +566,39 @@ async fn handle_dns_packet_with_push(
             // Register Notify waiter BEFORE checking downstream_q so zero wakeups are ever missed
             let notified = sess.downstream_notify.notified();
             tokio::pin!(notified);
-            let (next_seg, has_more) = {
+            let (mut next_seg, mut has_more) = {
                 let mut q = sess.downstream_q.lock().await;
-                let seg = q.pop_front();
-                let more = !q.is_empty();
-                (seg, more)
+                let mut unacked = sess.unacked_s2c.lock().await;
+                pop_or_retransmit(&mut q, &mut unacked)
             };
-            let (next_seg, has_more) = if next_seg.is_none() && frame.frame_type == FrameType::Poll {
-                let _ = tokio::time::timeout(Duration::from_millis(200), notified).await;
+            if next_seg.is_none() && frame.frame_type == FrameType::Poll {
+                let _ = tokio::time::timeout(Duration::from_millis(100), notified).await;
                 let mut q = sess.downstream_q.lock().await;
-                let seg = q.pop_front();
-                let more = !q.is_empty();
-                (seg, more)
-            } else {
-                (next_seg, has_more)
+                let mut unacked = sess.unacked_s2c.lock().await;
+                let (s, m) = pop_or_retransmit(&mut q, &mut unacked);
+                next_seg = s;
+                has_more = m;
+            }
+            let (c2s_ack, c2s_bits) = {
+                let rx = sess.c2s_rx_ack.lock().await;
+                (rx.cum_ack, rx.sack_bits)
             };
             let (resp_type, plain_resp) = match next_seg {
-                Some(seg) => {
-                    debug!("Sending S2C DATA seg pkt_id={} frag={}/{} len={} more={} to {:08x}", seg.pkt_id, seg.frag_idx + 1, seg.frag_total, seg.data.len(), has_more, sess.id);
+                Some(mut seg) => {
+                    seg.ack_seq = c2s_ack;
+                    seg.ack_bits = c2s_bits;
+                    debug!("Sending S2C DATA dseq={} pkt_id={} frag={}/{} len={} more={} to {:08x}", seg.data_seq, seg.pkt_id, seg.frag_idx + 1, seg.frag_total, seg.data.len(), has_more, sess.id);
                     (if has_more { FrameType::DataMore } else { FrameType::Data }, seg.encode())
                 }
-                None => (FrameType::Poll, vec![]),
+                None => (
+                    FrameType::Poll,
+                    PollAck {
+                        ack_seq: c2s_ack,
+                        ack_bits: c2s_bits,
+                    }
+                    .encode()
+                    .to_vec(),
+                ),
             };
             let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
             let mut resp_frame = TunnelFrame {
@@ -614,7 +700,9 @@ mod tests {
         fake_ipv4[12..16].copy_from_slice(&assigned_ip);
         fake_ipv4[16..20].copy_from_slice(&[8, 8, 8, 8]);
         let seg = InnerSegment {
+            data_seq: 1,
             ack_seq: 0,
+            ack_bits: 0,
             pkt_id: 1,
             frag_idx: 0,
             frag_total: 1,
