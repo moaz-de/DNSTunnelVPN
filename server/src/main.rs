@@ -489,7 +489,9 @@ async fn handle_dns_packet_with_push(
                 let txt = encode_txt_payload(&resp_frame.encode());
                 return Some(query.build_txt_response(&txt));
             }
-            // Pop next downstream segment; for empty POLL, long-poll up to 400ms for instant push
+            // Register Notify waiter BEFORE checking downstream_q so zero wakeups are ever missed
+            let notified = sess.downstream_notify.notified();
+            tokio::pin!(notified);
             let (next_seg, has_more) = {
                 let mut q = sess.downstream_q.lock().await;
                 let seg = q.pop_front();
@@ -497,11 +499,7 @@ async fn handle_dns_packet_with_push(
                 (seg, more)
             };
             let (next_seg, has_more) = if next_seg.is_none() && frame.frame_type == FrameType::Poll {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(200),
-                    sess.downstream_notify.notified(),
-                )
-                .await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), notified).await;
                 let mut q = sess.downstream_q.lock().await;
                 let seg = q.pop_front();
                 let more = !q.is_empty();
