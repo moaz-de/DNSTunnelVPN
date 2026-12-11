@@ -1,0 +1,418 @@
+mod crypto;
+mod dns;
+mod proto;
+
+use crate::crypto::{
+    aead_decrypt, aead_encrypt, server_handshake, ReplayWindow, SessionKeys, DIR_C2S, DIR_S2C,
+};
+use crate::dns::{DnsQuery, QTYPE_TXT};
+use crate::proto::{
+    decode_qname, decode_txt_payload, encode_txt_payload, fragment_packet, FrameType,
+    InnerSegment, Reassembler, TunnelFrame, PROTO_VERSION,
+};
+use dashmap::DashMap;
+use std::collections::VecDeque;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
+
+const MAX_DOWNSTREAM_FRAG: usize = 480;
+const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Session {
+    id: u32,
+    assigned_ip: [u8; 4],
+    keys: SessionKeys,
+    replay: Mutex<ReplayWindow>,
+    reassembler: Mutex<Reassembler>,
+    downstream_q: Mutex<VecDeque<InnerSegment>>,
+    s2c_seq: AtomicU32,
+    s2c_pkt_id: AtomicU16,
+    last_seen: Mutex<Instant>,
+}
+
+struct ServerState {
+    psk: Vec<u8>,
+    tunnel_domain: String,
+    sessions: DashMap<u32, Arc<Session>>,
+    ip_to_session: DashMap<[u8; 4], u32>,
+    next_session_id: AtomicU32,
+    next_ip_host: AtomicU32,
+    tun_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+}
+
+impl ServerState {
+    fn new(psk: Vec<u8>, tunnel_domain: String, tun_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>) -> Self {
+        Self {
+            psk,
+            tunnel_domain,
+            sessions: DashMap::new(),
+            ip_to_session: DashMap::new(),
+            next_session_id: AtomicU32::new(0x1000_0001),
+            next_ip_host: AtomicU32::new(2), // 10.66.0.2 .. 10.66.0.254
+            tun_tx,
+        }
+    }
+
+    fn alloc_ip(&self) -> [u8; 4] {
+        let host = (self.next_ip_host.fetch_add(1, Ordering::Relaxed) % 253) + 2;
+        [10, 66, 0, host as u8]
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "dnstunnel_server=info".into()),
+        )
+        .init();
+
+    let dns_bind = std::env::var("DNS_BIND").unwrap_or_else(|_| "0.0.0.0:5353".into());
+    let tunnel_domain = std::env::var("TUNNEL_DOMAIN").unwrap_or_else(|_| "t.example.com".into());
+    let psk = std::env::var("TUNNEL_PSK")
+        .unwrap_or_else(|_| "dnstunnel-test-psk".into())
+        .into_bytes();
+    let tun_name = std::env::var("TUN_NAME").unwrap_or_else(|_| "tun0".into());
+    let tun_enable = std::env::var("TUN_ENABLE").unwrap_or_else(|_| "true".into()) != "false";
+
+    let (tun_tx, mut tun_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
+    let state = Arc::new(ServerState::new(
+        psk,
+        tunnel_domain.clone(),
+        if tun_enable { Some(tun_tx) } else { None },
+    ));
+
+    if tun_enable {
+        let mut config = tun::Configuration::default();
+        config
+            .tun_name(&tun_name)
+            .address(Ipv4Addr::new(10, 66, 0, 1))
+            .netmask(Ipv4Addr::new(255, 255, 255, 0))
+            .mtu(1280)
+            .up();
+        #[cfg(target_os = "linux")]
+        config.platform_config(|p| {
+            p.ensure_root_privileges(true);
+        });
+
+        let dev = tun::create_as_async(&config)?;
+        let (mut tun_reader, mut tun_writer) = tokio::io::split(dev);
+        info!("TUN interface {} up at 10.66.0.1/24 (MTU 1280)", tun_name);
+
+        // Writer task: decrypted client IPv4 packets -> tun0
+        tokio::spawn(async move {
+            while let Some(pkt) = tun_rx.recv().await {
+                if let Err(e) = tun_writer.write_all(&pkt).await {
+                    warn!("TUN write error: {}", e);
+                }
+            }
+        });
+
+        // Reader task: return Internet IPv4 packets from tun0 -> session downstream queue
+        let state_tun = state.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 2048];
+            loop {
+                match tun_reader.read(&mut buf).await {
+                    Ok(n) if n >= 20 => {
+                        let pkt = &buf[..n];
+                        if (pkt[0] >> 4) != 4 {
+                            continue;
+                        }
+                        let dst_ip: [u8; 4] = pkt[16..20].try_into().unwrap();
+                        if let Some(sid) = state_tun.ip_to_session.get(&dst_ip).map(|v| *v) {
+                            if let Some(sess) = state_tun.sessions.get(&sid).map(|v| v.clone()) {
+                                let pkt_id = sess.s2c_pkt_id.fetch_add(1, Ordering::Relaxed);
+                                let segs = fragment_packet(pkt_id, 0, pkt, MAX_DOWNSTREAM_FRAG);
+                                let mut q = sess.downstream_q.lock().await;
+                                if q.len() < 256 {
+                                    for s in segs {
+                                        q.push_back(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!("TUN read error: {}", e);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+    } else {
+        info!("TUN_ENABLE=false: running in DNS-only test mode");
+    }
+
+    // Periodic idle session reaper
+    let state_reaper = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            for entry in state_reaper.sessions.iter() {
+                let last = *entry.value().last_seen.lock().await;
+                if now.duration_since(last) > SESSION_TIMEOUT {
+                    expired.push((*entry.key(), entry.value().assigned_ip));
+                }
+            }
+            for (sid, ip) in expired {
+                state_reaper.sessions.remove(&sid);
+                state_reaper.ip_to_session.remove(&ip);
+                info!("Session {:08x} expired", sid);
+            }
+        }
+    });
+
+    let socket = Arc::new(UdpSocket::bind(&dns_bind).await?);
+    info!(
+        "DNS Tunnel Server listening on udp://{} for domain *.{}",
+        dns_bind, tunnel_domain
+    );
+
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let (len, peer) = socket.recv_from(&mut buf).await?;
+        let pkt = buf[..len].to_vec();
+        let sock = socket.clone();
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Some(resp) = handle_dns_packet(&st, &pkt).await {
+                if let Err(e) = sock.send_to(&resp, peer).await {
+                    debug!("UDP send error to {}: {}", peer, e);
+                }
+            }
+        });
+    }
+}
+
+async fn handle_dns_packet(state: &ServerState, raw: &[u8]) -> Option<Vec<u8>> {
+    let query = DnsQuery::parse(raw).ok()?;
+    if query.qtype != QTYPE_TXT {
+        return Some(query.build_error_response(3)); // NXDOMAIN for non-TXT
+    }
+
+    let Ok(frame_bytes) = decode_qname(&query.qname_labels, &state.tunnel_domain) else {
+        return Some(query.build_error_response(3));
+    };
+    let Ok(frame) = TunnelFrame::decode(&frame_bytes) else {
+        return Some(query.build_error_response(1)); // FORMERR
+    };
+
+    match frame.frame_type {
+        FrameType::HandshakeInit => {
+            let sid = state.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let assigned_ip = state.alloc_ip();
+            let now_sec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            match server_handshake(&state.psk, &frame.payload, sid, assigned_ip, now_sec) {
+                Ok((keys, resp_payload)) => {
+                    let sess = Arc::new(Session {
+                        id: sid,
+                        assigned_ip,
+                        keys,
+                        replay: Mutex::new(ReplayWindow::new()),
+                        reassembler: Mutex::new(Reassembler::new()),
+                        downstream_q: Mutex::new(VecDeque::new()),
+                        s2c_seq: AtomicU32::new(1),
+                        s2c_pkt_id: AtomicU16::new(1),
+                        last_seen: Mutex::new(Instant::now()),
+                    });
+                    state.sessions.insert(sid, sess);
+                    state.ip_to_session.insert(assigned_ip, sid);
+                    info!(
+                        "New session {:08x} -> {}.{}.{}.{}",
+                        sid, assigned_ip[0], assigned_ip[1], assigned_ip[2], assigned_ip[3]
+                    );
+
+                    let resp_frame = TunnelFrame {
+                        version: PROTO_VERSION,
+                        frame_type: FrameType::HandshakeResp,
+                        session_id: sid,
+                        seq: 0,
+                        payload: resp_payload,
+                    };
+                    let txt = encode_txt_payload(&resp_frame.encode());
+                    Some(query.build_txt_response(&txt))
+                }
+                Err(e) => {
+                    warn!("Handshake rejected: {}", e);
+                    Some(query.build_error_response(5)) // REFUSED
+                }
+            }
+        }
+        FrameType::Data | FrameType::Poll => {
+            let Some(sess) = state.sessions.get(&frame.session_id).map(|v| v.clone()) else {
+                return Some(query.build_error_response(3));
+            };
+            *sess.last_seen.lock().await = Instant::now();
+
+            // Verify replay window & decrypt C2S payload
+            {
+                let mut rw = sess.replay.lock().await;
+                if rw.check_and_update(frame.seq).is_err() {
+                    return Some(query.build_error_response(5));
+                }
+            }
+            let aad = frame.header_bytes();
+            let Ok(plaintext) = aead_decrypt(&sess.keys.c2s_key, DIR_C2S, frame.seq, &aad, &frame.payload) else {
+                return Some(query.build_error_response(5));
+            };
+
+            if frame.frame_type == FrameType::Data {
+                if let Ok(seg) = InnerSegment::decode(&plaintext) {
+                    let completed = sess.reassembler.lock().await.push(seg);
+                    if let Some(ip_pkt) = completed {
+                        // Validate IPv4 & anti-spoofing source IP
+                        if ip_pkt.len() >= 20 && (ip_pkt[0] >> 4) == 4 && ip_pkt[12..16] == sess.assigned_ip {
+                            if let Some(tx) = &state.tun_tx {
+                                let _ = tx.try_send(ip_pkt);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pop next downstream segment (if any) and send encrypted TXT response
+            let next_seg = sess.downstream_q.lock().await.pop_front();
+            let (resp_type, plain_resp) = match next_seg {
+                Some(seg) => (FrameType::Data, seg.encode()),
+                None => (FrameType::Poll, vec![]),
+            };
+            let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
+            let mut resp_frame = TunnelFrame {
+                version: PROTO_VERSION,
+                frame_type: resp_type,
+                session_id: sess.id,
+                seq: s2c_seq,
+                payload: vec![],
+            };
+            let resp_aad = resp_frame.header_bytes();
+            let ct = aead_encrypt(&sess.keys.s2c_key, DIR_S2C, s2c_seq, &resp_aad, &plain_resp).ok()?;
+            resp_frame.payload = ct;
+
+            let txt = encode_txt_payload(&resp_frame.encode());
+            Some(query.build_txt_response(&txt))
+        }
+        FrameType::Close => {
+            if let Some((_, sess)) = state.sessions.remove(&frame.session_id) {
+                state.ip_to_session.remove(&sess.assigned_ip);
+                info!("Session {:08x} closed by client", frame.session_id);
+            }
+            Some(query.build_txt_response(b"OK"))
+        }
+        _ => Some(query.build_error_response(4)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{compute_init_tag, derive_session_keys};
+    use crate::dns::{parse_txt_response, QCLASS_IN};
+    use crate::proto::encode_qname;
+    use bytes::{BufMut, BytesMut};
+    use rand::rngs::OsRng;
+    use x25519_dalek::{EphemeralSecret, PublicKey};
+
+    fn build_dns_txt_query(id: u16, qname: &str) -> Vec<u8> {
+        let mut out = BytesMut::new();
+        out.put_u16(id);
+        out.put_u16(0x0100);
+        out.put_u16(1);
+        out.put_u16(0);
+        out.put_u16(0);
+        out.put_u16(0);
+        for label in qname.split('.').filter(|s| !s.is_empty()) {
+            out.put_u8(label.len() as u8);
+            out.put_slice(label.as_bytes());
+        }
+        out.put_u8(0);
+        out.put_u16(QTYPE_TXT);
+        out.put_u16(QCLASS_IN);
+        out.to_vec()
+    }
+
+    #[tokio::test]
+    async fn e2e_handshake_and_encrypted_data_via_dns() {
+        let (tun_tx, mut tun_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let psk = b"test-psk".to_vec();
+        let domain = "t.example.com".to_string();
+        let state = Arc::new(ServerState::new(psk.clone(), domain.clone(), Some(tun_tx)));
+
+        // 1. Client Handshake Init
+        let cli_secret = EphemeralSecret::random_from_rng(OsRng);
+        let cli_pub = PublicKey::from(&cli_secret);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let tag = compute_init_tag(&psk, cli_pub.as_bytes(), now);
+
+        let mut init_payload = Vec::new();
+        init_payload.extend_from_slice(cli_pub.as_bytes());
+        init_payload.extend_from_slice(&now.to_be_bytes());
+        init_payload.extend_from_slice(&tag);
+
+        let init_frame = TunnelFrame {
+            version: PROTO_VERSION,
+            frame_type: FrameType::HandshakeInit,
+            session_id: 0,
+            seq: 0,
+            payload: init_payload,
+        };
+        let qname = encode_qname(&init_frame.encode(), "n1", &domain);
+        let dns_resp = handle_dns_packet(&state, &build_dns_txt_query(1, &qname))
+            .await
+            .expect("handshake response");
+        let txt_bytes = parse_txt_response(&dns_resp).expect("txt");
+        let resp_frame = TunnelFrame::decode(&decode_txt_payload(&txt_bytes).unwrap()).unwrap();
+        assert_eq!(resp_frame.frame_type, FrameType::HandshakeResp);
+        let sid = resp_frame.session_id;
+        let srv_pub_bytes: [u8; 32] = resp_frame.payload[0..32].try_into().unwrap();
+        let assigned_ip: [u8; 4] = resp_frame.payload[32..36].try_into().unwrap();
+
+        let shared = cli_secret.diffie_hellman(&PublicKey::from(srv_pub_bytes));
+        let keys = derive_session_keys(shared.as_bytes(), cli_pub.as_bytes(), &srv_pub_bytes);
+
+        // 2. Client sends an encrypted IPv4 packet inside DNS DATA query
+        let mut fake_ipv4 = vec![0u8; 28];
+        fake_ipv4[0] = 0x45; // IPv4
+        fake_ipv4[12..16].copy_from_slice(&assigned_ip);
+        fake_ipv4[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        let seg = InnerSegment {
+            ack_seq: 0,
+            pkt_id: 1,
+            frag_idx: 0,
+            frag_total: 1,
+            data: fake_ipv4.clone(),
+        };
+        let mut data_frame = TunnelFrame {
+            version: PROTO_VERSION,
+            frame_type: FrameType::Data,
+            session_id: sid,
+            seq: 1,
+            payload: vec![],
+        };
+        data_frame.payload = aead_encrypt(&keys.c2s_key, DIR_C2S, 1, &data_frame.header_bytes(), &seg.encode()).unwrap();
+        let data_qname = encode_qname(&data_frame.encode(), "n2", &domain);
+        let data_resp = handle_dns_packet(&state, &build_dns_txt_query(2, &data_qname))
+            .await
+            .expect("data response");
+        assert!(!parse_txt_response(&data_resp).unwrap().is_empty());
+
+        // Verify server wrote the decrypted IPv4 packet to tun_tx
+        let received_ip = tun_rx.recv().await.expect("tun packet");
+        assert_eq!(received_ip, fake_ipv4);
+    }
+}

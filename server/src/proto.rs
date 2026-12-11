@@ -1,0 +1,317 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use bytes::{BufMut, BytesMut};
+use data_encoding::BASE32_NOPAD;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+pub const PROTO_VERSION: u8 = 0x01;
+pub const FRAME_HEADER_LEN: usize = 10;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameType {
+    HandshakeInit = 0x01,
+    HandshakeResp = 0x02,
+    Data = 0x03,
+    Poll = 0x04,
+    Close = 0x05,
+}
+
+impl TryFrom<u8> for FrameType {
+    type Error = ProtoError;
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
+        match v {
+            0x01 => Ok(Self::HandshakeInit),
+            0x02 => Ok(Self::HandshakeResp),
+            0x03 => Ok(Self::Data),
+            0x04 => Ok(Self::Poll),
+            0x05 => Ok(Self::Close),
+            _ => Err(ProtoError::InvalidFrameType(v)),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ProtoError {
+    #[error("frame too short")]
+    Truncated,
+    #[error("unsupported version: {0}")]
+    UnsupportedVersion(u8),
+    #[error("invalid frame type: {0}")]
+    InvalidFrameType(u8),
+    #[error("qname does not match tunnel domain")]
+    DomainMismatch,
+    #[error("base32 decode failed")]
+    Base32Error,
+    #[error("base64url decode failed")]
+    Base64Error,
+    #[error("invalid fragment metadata")]
+    InvalidFragment,
+}
+
+#[derive(Debug, Clone)]
+pub struct TunnelFrame {
+    pub version: u8,
+    pub frame_type: FrameType,
+    pub session_id: u32,
+    pub seq: u32,
+    pub payload: Vec<u8>,
+}
+
+impl TunnelFrame {
+    pub fn header_bytes(&self) -> [u8; FRAME_HEADER_LEN] {
+        let mut h = [0u8; FRAME_HEADER_LEN];
+        h[0] = self.version;
+        h[1] = self.frame_type as u8;
+        h[2..6].copy_from_slice(&self.session_id.to_be_bytes());
+        h[6..10].copy_from_slice(&self.seq.to_be_bytes());
+        h
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&self.header_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, ProtoError> {
+        if data.len() < FRAME_HEADER_LEN {
+            return Err(ProtoError::Truncated);
+        }
+        let version = data[0];
+        if version != PROTO_VERSION {
+            return Err(ProtoError::UnsupportedVersion(version));
+        }
+        let frame_type = FrameType::try_from(data[1])?;
+        let session_id = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+        let seq = u32::from_be_bytes([data[6], data[7], data[8], data[9]]);
+        let payload = data[FRAME_HEADER_LEN..].to_vec();
+        Ok(Self {
+            version,
+            frame_type,
+            session_id,
+            seq,
+            payload,
+        })
+    }
+}
+
+/// Encode binary frame into Base32 DNS QNAME labels under `tunnel_domain`.
+/// Example: `<b32_chunk1>.<b32_chunk2>.<nonce_hex>.t.example.com`
+pub fn encode_qname(frame_bytes: &[u8], nonce_hex: &str, tunnel_domain: &str) -> String {
+    let b32 = BASE32_NOPAD.encode(frame_bytes).to_lowercase();
+    let mut parts: Vec<&str> = b32
+        .as_bytes()
+        .chunks(60)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect();
+    parts.push(nonce_hex);
+    let mut qname = parts.join(".");
+    qname.push('.');
+    qname.push_str(tunnel_domain.trim_end_matches('.'));
+    qname
+}
+
+/// Extract binary frame from QNAME labels by stripping `tunnel_domain` and the trailing cache-buster nonce label.
+pub fn decode_qname(qname_labels: &[String], tunnel_domain: &str) -> Result<Vec<u8>, ProtoError> {
+    let domain_labels: Vec<&str> = tunnel_domain
+        .trim_end_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Need at least 1 data label + 1 nonce label + domain_labels
+    if qname_labels.len() < domain_labels.len() + 2 {
+        return Err(ProtoError::DomainMismatch);
+    }
+
+    let split_idx = qname_labels.len() - domain_labels.len();
+    for (a, b) in qname_labels[split_idx..].iter().zip(domain_labels.iter()) {
+        if !a.eq_ignore_ascii_case(b) {
+            return Err(ProtoError::DomainMismatch);
+        }
+    }
+
+    // Last label before domain is the cache-buster nonce; preceding labels are Base32 data
+    let data_labels = &qname_labels[..split_idx - 1];
+    let joined: String = data_labels
+        .iter()
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+    BASE32_NOPAD
+        .decode(joined.as_bytes())
+        .map_err(|_| ProtoError::Base32Error)
+}
+
+pub fn encode_txt_payload(frame_bytes: &[u8]) -> Vec<u8> {
+    URL_SAFE_NO_PAD.encode(frame_bytes).into_bytes()
+}
+
+pub fn decode_txt_payload(txt_bytes: &[u8]) -> Result<Vec<u8>, ProtoError> {
+    URL_SAFE_NO_PAD
+        .decode(txt_bytes)
+        .map_err(|_| ProtoError::Base64Error)
+}
+
+/// Inner decrypted data payload header (8 bytes):
+/// `[ack_seq: u32][pkt_id: u16][frag_idx: u8][frag_total: u8][data...]`
+pub const INNER_HDR_LEN: usize = 8;
+
+#[derive(Debug, Clone)]
+pub struct InnerSegment {
+    pub ack_seq: u32,
+    pub pkt_id: u16,
+    pub frag_idx: u8,
+    pub frag_total: u8,
+    pub data: Vec<u8>,
+}
+
+impl InnerSegment {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = BytesMut::with_capacity(INNER_HDR_LEN + self.data.len());
+        out.put_u32(self.ack_seq);
+        out.put_u16(self.pkt_id);
+        out.put_u8(self.frag_idx);
+        out.put_u8(self.frag_total);
+        out.put_slice(&self.data);
+        out.to_vec()
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < INNER_HDR_LEN {
+            return Err(ProtoError::Truncated);
+        }
+        let ack_seq = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let pkt_id = u16::from_be_bytes([buf[4], buf[5]]);
+        let frag_idx = buf[6];
+        let frag_total = buf[7];
+        if frag_total == 0 || frag_idx >= frag_total {
+            return Err(ProtoError::InvalidFragment);
+        }
+        Ok(Self {
+            ack_seq,
+            pkt_id,
+            frag_idx,
+            frag_total,
+            data: buf[INNER_HDR_LEN..].to_vec(),
+        })
+    }
+}
+
+/// Fragment a raw IPv4 packet into `InnerSegment`s of at most `max_frag_data` bytes each.
+pub fn fragment_packet(pkt_id: u16, ack_seq: u32, packet: &[u8], max_frag_data: usize) -> Vec<InnerSegment> {
+    if packet.is_empty() {
+        return vec![];
+    }
+    let chunks: Vec<&[u8]> = packet.chunks(max_frag_data.max(1)).collect();
+    let total = chunks.len() as u8;
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| InnerSegment {
+            ack_seq,
+            pkt_id,
+            frag_idx: i as u8,
+            frag_total: total,
+            data: c.to_vec(),
+        })
+        .collect()
+}
+
+/// Reassembles fragmented IPv4 packets per session, evicting stale incomplete packets.
+pub struct Reassembler {
+    pending: HashMap<u16, PendingPacket>,
+}
+
+struct PendingPacket {
+    total: u8,
+    received: u8,
+    parts: Vec<Option<Vec<u8>>>,
+    created_at: Instant,
+}
+
+impl Reassembler {
+    pub fn new() -> Self {
+        Self {
+            pending: HashMap::new(),
+        }
+    }
+
+    pub fn push(&mut self, seg: InnerSegment) -> Option<Vec<u8>> {
+        // Evict stale entries older than 5s
+        let now = Instant::now();
+        self.pending
+            .retain(|_, v| now.duration_since(v.created_at) < Duration::from_secs(5));
+
+        if seg.frag_total == 1 {
+            return Some(seg.data);
+        }
+
+        let entry = self.pending.entry(seg.pkt_id).or_insert_with(|| PendingPacket {
+            total: seg.frag_total,
+            received: 0,
+            parts: vec![None; seg.frag_total as usize],
+            created_at: now,
+        });
+
+        if entry.total != seg.frag_total {
+            return None;
+        }
+        let idx = seg.frag_idx as usize;
+        if idx < entry.parts.len() && entry.parts[idx].is_none() {
+            entry.parts[idx] = Some(seg.data);
+            entry.received += 1;
+        }
+
+        if entry.received == entry.total {
+            let completed = self.pending.remove(&seg.pkt_id)?;
+            let mut full = Vec::new();
+            for p in completed.parts.into_iter().flatten() {
+                full.extend_from_slice(&p);
+            }
+            return Some(full);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qname_case_insensitive_roundtrip() {
+        let frame = TunnelFrame {
+            version: PROTO_VERSION,
+            frame_type: FrameType::Data,
+            session_id: 0x11223344,
+            seq: 42,
+            payload: b"hello-dns-tunnel".to_vec(),
+        };
+        let qname = encode_qname(&frame.encode(), "deadbeef", "t.example.com");
+        // Simulate recursive resolver randomizing case
+        let labels: Vec<String> = qname.split('.').map(|s| s.to_ascii_uppercase()).collect();
+        let decoded_bytes = decode_qname(&labels, "t.example.com").expect("decode qname");
+        let decoded = TunnelFrame::decode(&decoded_bytes).expect("decode frame");
+        assert_eq!(decoded.session_id, 0x11223344);
+        assert_eq!(decoded.seq, 42);
+        assert_eq!(decoded.payload, b"hello-dns-tunnel");
+    }
+
+    #[test]
+    fn fragmentation_and_reassembly() {
+        let original: Vec<u8> = (0..1280).map(|i| (i % 251) as u8).collect();
+        let frags = fragment_packet(7, 99, &original, 80);
+        assert_eq!(frags.len(), 16);
+
+        let mut reassembler = Reassembler::new();
+        let mut out = None;
+        // Deliver out of order
+        for f in frags.into_iter().rev() {
+            out = reassembler.push(f);
+        }
+        assert_eq!(out.expect("reassembled"), original);
+    }
+}
