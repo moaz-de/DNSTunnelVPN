@@ -21,7 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-const MAX_DOWNSTREAM_FRAG: usize = 800;
+const MAX_DOWNSTREAM_FRAG: usize = 700;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Session {

@@ -158,36 +158,44 @@ class DnsVpnService : VpnService() {
                 val c2sSeq = AtomicInteger(1)
                 val pktIdGen = AtomicInteger(1)
                 val reassembler = TunnelProto.Reassembler()
-                val sockLock = Any()
+                val sendLock = Any()
+                @Volatile var lastDataAtMs = System.currentTimeMillis()
 
-                fun exchangeDns(frame: TunnelProto.TunnelFrame): Boolean {
-                    val nonce = Integer.toHexString(txId.get() and 0xFFF)
+                fun sendDns(frame: TunnelProto.TunnelFrame) {
+                    val nonce = Integer.toHexString(txId.get() and 0xFFFF)
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
                     val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
-                    val respData: ByteArray? = synchronized(sockLock) {
+                    synchronized(sendLock) {
                         sock.send(DatagramPacket(dnsReq, dnsReq.size))
-                        val rBuf = ByteArray(2048)
-                        val rPkt = DatagramPacket(rBuf, rBuf.size)
+                    }
+                }
+
+                // 3. Dedicated full-duplex DNS receiver coroutine (pipelined)
+                sock.soTimeout = 0 // non-blocking wait in dedicated receiver thread
+                val recvJob = launch {
+                    val rBuf = ByteArray(2048)
+                    val rPkt = DatagramPacket(rBuf, rBuf.size)
+                    while (isActive) {
                         try {
                             sock.receive(rPkt)
-                            rBuf.copyOf(rPkt.length)
                         } catch (_: Exception) {
-                            null
+                            if (!isActive) break
+                            continue
                         }
-                    }
-                    if (respData != null) {
-                        val txt = DnsCodec.parseTxtResponse(respData) ?: return false
-                        val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: return false
-                        val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: return false
+                        val respData = rBuf.copyOf(rPkt.length)
+                        val txt = DnsCodec.parseTxtResponse(respData) ?: continue
+                        val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: continue
+                        val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: continue
                         val plain = TunnelCrypto.aeadDecrypt(
                             keys.s2cKey,
                             TunnelCrypto.DIR_S2C,
                             downFrame.seq,
                             downFrame.headerBytes(),
                             downFrame.payload
-                        ) ?: return false
+                        ) ?: continue
                         if (downFrame.frameType == TunnelProto.TYPE_DATA && plain.isNotEmpty()) {
-                            val seg = TunnelProto.InnerSegment.decode(plain) ?: return true
+                            lastDataAtMs = System.currentTimeMillis()
+                            val seg = TunnelProto.InnerSegment.decode(plain) ?: continue
                             val fullPkt = reassembler.push(seg)
                             if (fullPkt != null) {
                                 synchronized(tunOut) {
@@ -196,15 +204,12 @@ class DnsVpnService : VpnService() {
                                 bytesDown += fullPkt.size
                                 _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                             }
-                            return true
                         }
                     }
-                    return false
                 }
 
-                // 3. Downstream adaptive polling loop
+                // 4. Pipelined downstream poller coroutine
                 val pollJob = launch {
-                    var idleDelay = 20L
                     while (isActive) {
                         val seq = c2sSeq.getAndIncrement()
                         val pollFrame = TunnelProto.TunnelFrame(
@@ -220,28 +225,25 @@ class DnsVpnService : VpnService() {
                             pollFrame.headerBytes(),
                             ByteArray(0)
                         )
-                        val gotData = exchangeDns(pollFrame.copy(payload = ct))
-                        if (gotData) {
-                            idleDelay = 15L
-                            continue // Drain downstream queue immediately without sleeping
-                        }
-                        delay(idleDelay)
-                        idleDelay = minOf(idleDelay * 2, 100L)
+                        sendDns(pollFrame.copy(payload = ct))
+                        val active = (System.currentTimeMillis() - lastDataAtMs) < 1500L
+                        delay(if (active) 25L else 150L)
                     }
                 }
 
-                // 4. Upstream TUN read loop
+                // 5. Upstream TUN read loop (pipelined)
                 val buf = ByteArray(2048)
                 while (isActive) {
                     val n = tunIn.read(buf)
                     if (n <= 0) continue
+                    lastDataAtMs = System.currentTimeMillis()
                     val ipPkt = buf.copyOf(n)
                     bytesUp += n
                     _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
 
                     val pid = pktIdGen.getAndIncrement().toShort()
                     val frags = TunnelProto.fragmentPacket(pid, 0, ipPkt, 95)
-                    for (seg in frags) {
+                    for ((idx, seg) in frags.withIndex()) {
                         val seq = c2sSeq.getAndIncrement()
                         val hdrFrame = TunnelProto.TunnelFrame(
                             frameType = TunnelProto.TYPE_DATA,
@@ -256,10 +258,12 @@ class DnsVpnService : VpnService() {
                             hdrFrame.headerBytes(),
                             seg.encode()
                         )
-                        exchangeDns(hdrFrame.copy(payload = ct))
+                        sendDns(hdrFrame.copy(payload = ct))
+                        if (idx > 0 && idx % 6 == 0) delay(2L)
                     }
                 }
                 pollJob.cancel()
+                recvJob.cancel()
             } catch (e: Exception) {
                 if (isActive) {
                     _status.value = VpnStatus.Error(e.message ?: "Connection failed")

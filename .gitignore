@@ -1,4 +1,7 @@
-# Rust
+# Local databases / secrets
+*.db
+*.sqlite
+
 server/target/
 **/*.rs.bk
 
