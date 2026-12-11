@@ -96,7 +96,7 @@ async fn main() -> anyhow::Result<()> {
             .tun_name(&tun_name)
             .address(Ipv4Addr::new(10, 66, 0, 1))
             .netmask(Ipv4Addr::new(255, 255, 255, 0))
-            .mtu(1280)
+            .mtu(680)
             .up();
         #[cfg(target_os = "linux")]
         config.platform_config(|p| {

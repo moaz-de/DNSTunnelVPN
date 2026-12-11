@@ -89,34 +89,66 @@ class DnsVpnService : VpnService() {
             _status.value = VpnStatus.Connecting
             try {
                 val serverAddr = InetAddress.getByName(serverIp)
+                val tcpInRef = java.util.concurrent.atomic.AtomicReference<DataInputStream?>()
+                val tcpOutRef = java.util.concurrent.atomic.AtomicReference<DataOutputStream?>()
+                val tcpConnLock = Any()
+
+                @Volatile var currentTimeoutMs = 5000
+
+                fun openTcpSocket() {
+                    synchronized(tcpConnLock) {
+                        try { tcpSocket?.close() } catch (_: Exception) {}
+                        val sock = Socket()
+                        sock.bind(null) // allocate native fd before VpnService.protect()
+                        if (!protect(sock)) {
+                            throw IllegalStateException("VpnService.protect() failed")
+                        }
+                        sock.tcpNoDelay = true
+                        sock.soTimeout = currentTimeoutMs
+                        sock.connect(InetSocketAddress(serverAddr, serverPort), 5000)
+                        tcpSocket = sock
+                        tcpInRef.set(DataInputStream(sock.getInputStream()))
+                        tcpOutRef.set(DataOutputStream(sock.getOutputStream()))
+                    }
+                }
+
                 val sendRaw: (ByteArray) -> Unit
                 val recvRaw: () -> ByteArray
                 val setTimeout: (Int) -> Unit
 
                 if (useTcp) {
-                    val sock = Socket()
-                    sock.bind(null) // allocate native fd before VpnService.protect()
-                    if (!protect(sock)) {
-                        throw IllegalStateException("VpnService.protect() failed")
-                    }
-                    sock.tcpNoDelay = true
-                    sock.soTimeout = 5000
-                    sock.connect(InetSocketAddress(serverAddr, serverPort), 5000)
-                    tcpSocket = sock
-                    val tcpIn = DataInputStream(sock.getInputStream())
-                    val tcpOut = DataOutputStream(sock.getOutputStream())
+                    openTcpSocket()
                     sendRaw = { data ->
-                        tcpOut.writeShort(data.size)
-                        tcpOut.write(data)
-                        tcpOut.flush()
+                        try {
+                            val out = tcpOutRef.get() ?: throw java.io.IOException("No TCP stream")
+                            out.writeShort(data.size)
+                            out.write(data)
+                            out.flush()
+                        } catch (e: java.io.IOException) {
+                            openTcpSocket()
+                            val out = tcpOutRef.get() ?: throw e
+                            out.writeShort(data.size)
+                            out.write(data)
+                            out.flush()
+                        }
                     }
                     recvRaw = {
-                        val len = tcpIn.readUnsignedShort()
-                        val buf = ByteArray(len)
-                        tcpIn.readFully(buf)
-                        buf
+                        val inp = tcpInRef.get() ?: throw java.io.IOException("No TCP stream")
+                        try {
+                            val len = inp.readUnsignedShort()
+                            val buf = ByteArray(len)
+                            inp.readFully(buf)
+                            buf
+                        } catch (e: java.io.IOException) {
+                            if (e is java.net.SocketTimeoutException) throw e
+                            openTcpSocket()
+                            throw e
+                        }
                     }
-                    setTimeout = { ms -> sock.soTimeout = ms }
+                    setTimeout = { ms ->
+                        currentTimeoutMs = ms
+                        tcpSocket?.soTimeout = ms
+                    }
                 } else {
                     val sock = DatagramSocket()
                     if (!protect(sock)) {
@@ -197,7 +229,7 @@ class DnsVpnService : VpnService() {
                     .addAddress(assignedIpStr, 24)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("8.8.8.8")
-                    .setMtu(1280)
+                    .setMtu(680)
                 val pfd = builder.establish() ?: throw IllegalStateException("TUN establish() returned null")
                 tunFd = pfd
 
