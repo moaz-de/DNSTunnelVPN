@@ -91,7 +91,7 @@ class DnsVpnService : VpnService() {
             _status.value = VpnStatus.Connecting
             try {
                 val serverAddr = InetAddress.getByName(serverIp)
-                val tcpPoolSize = if (useTcp && !directFast) 4 else 1
+                val tcpPoolSize = 1
 
                 class TcpSlot {
                     val connLock = Any()
@@ -396,12 +396,12 @@ class DnsVpnService : VpnService() {
                         return@launch
                     }
                     while (isActive) {
-                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2500L) 12 else 3
+                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2500L) 4 else 1
                         if (inFlightPolls.get() < maxInFlight) {
                             sendOnePoll()
-                            delay(3L)
+                            delay(5L)
                         } else {
-                            delay(15L)
+                            delay(20L)
                         }
                     }
                 }

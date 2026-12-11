@@ -498,7 +498,7 @@ async fn handle_dns_packet_with_push(
             };
             let (next_seg, has_more) = if next_seg.is_none() && frame.frame_type == FrameType::Poll {
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(400),
+                    Duration::from_millis(200),
                     sess.downstream_notify.notified(),
                 )
                 .await;
