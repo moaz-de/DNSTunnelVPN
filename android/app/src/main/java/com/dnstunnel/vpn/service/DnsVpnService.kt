@@ -150,7 +150,7 @@ class DnsVpnService : VpnService() {
 
                 val tcpPool = if (useTcp) List(tcpPoolSize) { TcpSlot() } else emptyList()
                 val poolIdx = AtomicInteger(0)
-                @Volatile var currentTimeoutMs = 5000
+                val currentTimeoutMs = AtomicInteger(5000)
 
                 val sendRaw: (ByteArray) -> Unit
                 val setTimeout: (Int) -> Unit
@@ -159,10 +159,10 @@ class DnsVpnService : VpnService() {
                     tcpPool[0].open(5000)
                     sendRaw = { data ->
                         val idx = (poolIdx.getAndIncrement() and 0x7FFFFFFF) % tcpPoolSize
-                        tcpPool[idx].send(data, currentTimeoutMs)
+                        tcpPool[idx].send(data, currentTimeoutMs.get())
                     }
                     setTimeout = { ms ->
-                        currentTimeoutMs = ms
+                        currentTimeoutMs.set(ms)
                         for (slot in tcpPool) slot.sock?.soTimeout = ms
                     }
                 } else {
