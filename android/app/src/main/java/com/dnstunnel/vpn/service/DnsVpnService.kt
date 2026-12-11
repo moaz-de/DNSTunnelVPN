@@ -201,23 +201,20 @@ class DnsVpnService : VpnService() {
                 for (attempt in 0 until 3) {
                     val qname = TunnelProto.encodeQname(initFrame.encode(), "h$attempt", domain)
                     val queryBytes = DnsCodec.buildTxtQuery(txId.getAndIncrement(), qname)
-                    if (useTcp) {
-                        tcpPool[0].send(queryBytes, 5000)
-                    } else {
-                        sendRaw(queryBytes)
-                    }
                     try {
-                        handshakeResp = if (useTcp) {
-                            tcpPool[0].recv(5000)
+                        if (useTcp) {
+                            tcpPool[0].send(queryBytes, 5000)
+                            handshakeResp = tcpPool[0].recv(5000)
                         } else {
+                            sendRaw(queryBytes)
                             val rBuf = ByteArray(2048)
                             val rPkt = DatagramPacket(rBuf, rBuf.size)
                             udpSocket!!.receive(rPkt)
-                            rBuf.copyOf(rPkt.length)
+                            handshakeResp = rBuf.copyOf(rPkt.length)
                         }
                         break
-                    } catch (_: java.net.SocketTimeoutException) {
-                        if (attempt == 2) throw IllegalStateException("Handshake timed out (3 attempts)")
+                    } catch (e: java.io.IOException) {
+                        if (attempt == 2) throw IllegalStateException("Handshake failed: ${e.message}")
                     }
                 }
                 val hsBytes = handshakeResp ?: throw IllegalStateException("Handshake failed")
@@ -273,7 +270,11 @@ class DnsVpnService : VpnService() {
                     val nonce = Integer.toHexString(txId.getAndIncrement() and 0xFFFF)
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
                     val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
-                    sendRaw(dnsReq)
+                    try {
+                        sendRaw(dnsReq)
+                    } catch (_: Exception) {
+                        // Ignore transient slot reset; other pool slots continue
+                    }
                 }
 
                 fun sendOnePoll() {
