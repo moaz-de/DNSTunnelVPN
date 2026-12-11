@@ -24,6 +24,11 @@ use tracing::{debug, info, warn};
 const MAX_DOWNSTREAM_FRAG: usize = 700;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
+struct DirectPush {
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    tickets: VecDeque<(u16, Vec<u8>)>,
+}
+
 struct Session {
     id: u32,
     assigned_ip: [u8; 4],
@@ -32,7 +37,7 @@ struct Session {
     reassembler: Mutex<Reassembler>,
     downstream_q: Mutex<VecDeque<InnerSegment>>,
     downstream_notify: Notify,
-    push_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
+    push_state: Mutex<Option<DirectPush>>,
     s2c_seq: AtomicU32,
     s2c_pkt_id: AtomicU16,
     last_seen: Mutex<Instant>,
@@ -134,9 +139,16 @@ async fn main() -> anyhow::Result<()> {
                                 debug!("TUN->S2C: {}B for session {:08x}", n, sid);
                                 let pkt_id = sess.s2c_pkt_id.fetch_add(1, Ordering::Relaxed);
                                 let packed = compress_packet(pkt);
-                                // If Direct Push TCP stream is active, push 1-shot DNS TXT immediately!
-                                let push_opt = sess.push_tx.lock().await.clone();
-                                if let Some(ptx) = push_opt {
+                                // If Direct Push TCP stream has a pending DNS ticket, reply 1:1 immediately!
+                                let ticket_opt = {
+                                    let mut guard = sess.push_state.lock().await;
+                                    if let Some(dp) = guard.as_mut() {
+                                        dp.tickets.pop_front().map(|t| (dp.tx.clone(), t))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((ptx, (qid, qname_raw))) = ticket_opt {
                                     let seg = InnerSegment {
                                         ack_seq: 0,
                                         pkt_id,
@@ -161,21 +173,22 @@ async fn main() -> anyhow::Result<()> {
                                     ) {
                                         resp_frame.payload = ct;
                                         let txt = encode_txt_payload(&resp_frame.encode());
-                                        let dummy_q = DnsQuery {
-                                            id: 0,
+                                        let matched_q = DnsQuery {
+                                            id: qid,
                                             flags: 0x0100,
-                                            qname_raw: b"\x01p\x00".to_vec(),
-                                            qname_labels: vec!["p".into()],
+                                            qname_raw,
+                                            qname_labels: vec![],
                                             qtype: QTYPE_TXT,
                                             qclass: 1,
                                             edns_udp_size: 4096,
                                             opt_rdata: vec![],
                                         };
-                                        let dns_resp = dummy_q.build_txt_response(&txt);
+                                        let dns_resp = matched_q.build_txt_response(&txt);
                                         if ptx.try_send(dns_resp).is_err() {
-                                            *sess.push_tx.lock().await = None;
+                                            *sess.push_state.lock().await = None;
+                                        } else {
+                                            continue;
                                         }
-                                        continue;
                                     }
                                 }
                                 let segs = fragment_packet(pkt_id, 0, &packed, MAX_DOWNSTREAM_FRAG);
@@ -381,7 +394,7 @@ async fn handle_dns_packet_with_push(
                         reassembler: Mutex::new(Reassembler::new()),
                         downstream_q: Mutex::new(VecDeque::new()),
                         downstream_notify: Notify::new(),
-                        push_tx: Mutex::new(None),
+                        push_state: Mutex::new(None),
                         s2c_seq: AtomicU32::new(1),
                         s2c_pkt_id: AtomicU16::new(1),
                         last_seen: Mutex::new(Instant::now()),
@@ -445,10 +458,36 @@ async fn handle_dns_packet_with_push(
             }
 
             if is_opt_direct {
-                if let Some(ptx) = push_tx {
-                    *sess.push_tx.lock().await = Some(ptx);
+                // If a packet is already queued in downstream_q, reply immediately with this query's ID!
+                let queued_seg = sess.downstream_q.lock().await.pop_front();
+                if queued_seg.is_none() {
+                    if let Some(ptx) = push_tx {
+                        let mut guard = sess.push_state.lock().await;
+                        let dp = guard.get_or_insert_with(|| DirectPush {
+                            tx: ptx.clone(),
+                            tickets: VecDeque::with_capacity(32),
+                        });
+                        dp.tx = ptx;
+                        if dp.tickets.len() < 32 {
+                            dp.tickets.push_back((query.id, query.qname_raw.clone()));
+                        }
+                    }
+                    return None;
                 }
-                return None; // Direct push mode: no empty POLL response needed
+                // Fall through with queued_seg to reply immediately using query.id
+                let seg = queued_seg.unwrap();
+                let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
+                let mut resp_frame = TunnelFrame {
+                    version: PROTO_VERSION,
+                    frame_type: FrameType::Data,
+                    session_id: sess.id,
+                    seq: s2c_seq,
+                    payload: vec![],
+                };
+                let ct = aead_encrypt(&sess.keys.s2c_key, DIR_S2C, s2c_seq, &resp_frame.header_bytes(), &seg.encode()).ok()?;
+                resp_frame.payload = ct;
+                let txt = encode_txt_payload(&resp_frame.encode());
+                return Some(query.build_txt_response(&txt));
             }
             // Pop next downstream segment; for empty POLL, long-poll up to 400ms for instant push
             let (next_seg, has_more) = {

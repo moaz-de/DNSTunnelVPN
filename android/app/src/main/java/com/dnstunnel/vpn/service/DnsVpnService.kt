@@ -331,7 +331,9 @@ class DnsVpnService : VpnService() {
                             bytesDown += fullPkt.size
                             _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                         }
-                        if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 8) {
+                        if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && directFast && inFlightPolls.get() < 8) {
+                            sendOnePoll()
+                        } else if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 8) {
                             sendOnePoll()
                         }
                     }
@@ -379,11 +381,18 @@ class DnsVpnService : VpnService() {
                     })
                 }
 
-                // 4. Windowed downstream long-poll coroutine (disabled in Direct Fast Mode)
+                // 4. Windowed downstream long-poll / ticket coroutine
                 val pollJob = launch {
                     if (directFast) {
-                        // Register TCP push stream once; server pushes all packets immediately
-                        sendOnePoll()
+                        // Keep 8 matched DNS query tickets ready on the server so port-53 DPI passes every push 1:1
+                        while (isActive) {
+                            if (inFlightPolls.get() < 8) {
+                                sendOnePoll()
+                                delay(5L)
+                            } else {
+                                delay(25L)
+                            }
+                        }
                         return@launch
                     }
                     while (isActive) {
