@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 
-const MAX_DOWNSTREAM_FRAG: usize = 700;
+const MAX_DOWNSTREAM_FRAG: usize = 300;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct DirectPush {

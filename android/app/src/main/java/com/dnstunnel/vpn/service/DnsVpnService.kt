@@ -250,7 +250,7 @@ class DnsVpnService : VpnService() {
                     .addAddress(assignedIpStr, 24)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("8.8.8.8")
-                    .setMtu(if (directFast) 1280 else 680)
+                    .setMtu(if (directFast) 1280 else 576)
                 val pfd = builder.establish() ?: throw IllegalStateException("TUN establish() returned null")
                 tunFd = pfd
 
@@ -416,7 +416,7 @@ class DnsVpnService : VpnService() {
 
                 // 5. Upstream TUN read loop (compressed + pipelined)
                 val buf = ByteArray(2048)
-                val maxFrag = if (directFast) 1400 else 95
+                val maxFrag = if (directFast) 1400 else 64
                 while (isActive) {
                     val n = tunIn.read(buf)
                     if (n <= 0) continue
