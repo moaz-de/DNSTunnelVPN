@@ -95,6 +95,7 @@ class DnsVpnService : VpnService() {
 
                 if (useTcp) {
                     val sock = Socket()
+                    sock.bind(null) // allocate native fd before VpnService.protect()
                     if (!protect(sock)) {
                         throw IllegalStateException("VpnService.protect() failed")
                     }
