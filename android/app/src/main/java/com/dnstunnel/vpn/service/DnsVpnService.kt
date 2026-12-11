@@ -214,6 +214,8 @@ class DnsVpnService : VpnService() {
                 val sendLock = Any()
                 val lastDataAtMs = AtomicLong(System.currentTimeMillis())
 
+                val inFlightPolls = AtomicInteger(0)
+
                 fun sendDns(frame: TunnelProto.TunnelFrame) {
                     val nonce = Integer.toHexString(txId.get() and 0xFFFF)
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
@@ -221,6 +223,25 @@ class DnsVpnService : VpnService() {
                     synchronized(sendLock) {
                         sendRaw(dnsReq)
                     }
+                }
+
+                fun sendOnePoll() {
+                    val seq = c2sSeq.getAndIncrement()
+                    val pollFrame = TunnelProto.TunnelFrame(
+                        frameType = TunnelProto.TYPE_POLL,
+                        sessionId = sessionId,
+                        seq = seq,
+                        payload = ByteArray(0)
+                    )
+                    val ct = TunnelCrypto.aeadEncrypt(
+                        keys.c2sKey,
+                        TunnelCrypto.DIR_C2S,
+                        seq,
+                        pollFrame.headerBytes(),
+                        ByteArray(0)
+                    )
+                    inFlightPolls.incrementAndGet()
+                    sendDns(pollFrame.copy(payload = ct))
                 }
 
                 // 3. Dedicated full-duplex DNS receiver coroutine (pipelined)
@@ -231,6 +252,7 @@ class DnsVpnService : VpnService() {
                             recvRaw()
                         } catch (_: Exception) {
                             if (!isActive) break
+                            delay(50)
                             continue
                         }
                         val txt = DnsCodec.parseTxtResponse(respData) ?: continue
@@ -243,7 +265,10 @@ class DnsVpnService : VpnService() {
                             downFrame.headerBytes(),
                             downFrame.payload
                         ) ?: continue
-                        if (downFrame.frameType == TunnelProto.TYPE_DATA && plain.isNotEmpty()) {
+                        if (downFrame.frameType == TunnelProto.TYPE_POLL) {
+                            inFlightPolls.updateAndGet { maxOf(0, it - 1) }
+                        } else if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && plain.isNotEmpty()) {
+                            inFlightPolls.updateAndGet { maxOf(0, it - 1) }
                             lastDataAtMs.set(System.currentTimeMillis())
                             val seg = TunnelProto.InnerSegment.decode(plain) ?: continue
                             val fullPkt = reassembler.push(seg)
@@ -254,30 +279,23 @@ class DnsVpnService : VpnService() {
                                 bytesDown += fullPkt.size
                                 _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                             }
+                            if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 4) {
+                                sendOnePoll()
+                            }
                         }
                     }
                 }
 
-                // 4. Pipelined downstream poller coroutine
+                // 4. Windowed downstream long-poll coroutine (never floods resolver)
                 val pollJob = launch {
                     while (isActive) {
-                        val seq = c2sSeq.getAndIncrement()
-                        val pollFrame = TunnelProto.TunnelFrame(
-                            frameType = TunnelProto.TYPE_POLL,
-                            sessionId = sessionId,
-                            seq = seq,
-                            payload = ByteArray(0)
-                        )
-                        val ct = TunnelCrypto.aeadEncrypt(
-                            keys.c2sKey,
-                            TunnelCrypto.DIR_C2S,
-                            seq,
-                            pollFrame.headerBytes(),
-                            ByteArray(0)
-                        )
-                        sendDns(pollFrame.copy(payload = ct))
-                        val active = (System.currentTimeMillis() - lastDataAtMs.get()) < 1500L
-                        delay(if (active) 25L else 150L)
+                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2000L) 3 else 1
+                        if (inFlightPolls.get() < maxInFlight) {
+                            sendOnePoll()
+                            delay(20L)
+                        } else {
+                            delay(30L)
+                        }
                     }
                 }
 

@@ -13,6 +13,7 @@ object TunnelProto {
     const val TYPE_DATA: Byte = 0x03
     const val TYPE_POLL: Byte = 0x04
     const val TYPE_CLOSE: Byte = 0x05
+    const val TYPE_DATA_MORE: Byte = 0x06
 
     private const val B32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
 

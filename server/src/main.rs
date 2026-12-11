@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::{debug, info, warn};
 
 const MAX_DOWNSTREAM_FRAG: usize = 700;
@@ -31,6 +31,7 @@ struct Session {
     replay: Mutex<ReplayWindow>,
     reassembler: Mutex<Reassembler>,
     downstream_q: Mutex<VecDeque<InnerSegment>>,
+    downstream_notify: Notify,
     s2c_seq: AtomicU32,
     s2c_pkt_id: AtomicU16,
     last_seen: Mutex<Instant>,
@@ -137,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
                                     for s in segs {
                                         q.push_back(s);
                                     }
+                                    sess.downstream_notify.notify_waiters();
                                 }
                             }
                         }
@@ -303,6 +305,7 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::Sock
                         replay: Mutex::new(ReplayWindow::new()),
                         reassembler: Mutex::new(Reassembler::new()),
                         downstream_q: Mutex::new(VecDeque::new()),
+                        downstream_notify: Notify::new(),
                         s2c_seq: AtomicU32::new(1),
                         s2c_pkt_id: AtomicU16::new(1),
                         last_seen: Mutex::new(Instant::now()),
@@ -363,12 +366,30 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::Sock
                 }
             }
 
-            // Pop next downstream segment (if any) and send encrypted TXT response
-            let next_seg = sess.downstream_q.lock().await.pop_front();
+            // Pop next downstream segment; for empty POLL, long-poll up to 400ms for instant push
+            let (next_seg, has_more) = {
+                let mut q = sess.downstream_q.lock().await;
+                let seg = q.pop_front();
+                let more = !q.is_empty();
+                (seg, more)
+            };
+            let (next_seg, has_more) = if next_seg.is_none() && frame.frame_type == FrameType::Poll {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(400),
+                    sess.downstream_notify.notified(),
+                )
+                .await;
+                let mut q = sess.downstream_q.lock().await;
+                let seg = q.pop_front();
+                let more = !q.is_empty();
+                (seg, more)
+            } else {
+                (next_seg, has_more)
+            };
             let (resp_type, plain_resp) = match next_seg {
                 Some(seg) => {
-                    debug!("Sending S2C DATA seg pkt_id={} frag={}/{} len={} to {:08x}", seg.pkt_id, seg.frag_idx + 1, seg.frag_total, seg.data.len(), sess.id);
-                    (FrameType::Data, seg.encode())
+                    debug!("Sending S2C DATA seg pkt_id={} frag={}/{} len={} more={} to {:08x}", seg.pkt_id, seg.frag_idx + 1, seg.frag_total, seg.data.len(), has_more, sess.id);
+                    (if has_more { FrameType::DataMore } else { FrameType::Data }, seg.encode())
                 }
                 None => (FrameType::Poll, vec![]),
             };

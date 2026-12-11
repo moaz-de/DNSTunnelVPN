@@ -16,6 +16,7 @@ pub enum FrameType {
     Data = 0x03,
     Poll = 0x04,
     Close = 0x05,
+    DataMore = 0x06,
 }
 
 impl TryFrom<u8> for FrameType {
@@ -27,6 +28,7 @@ impl TryFrom<u8> for FrameType {
             0x03 => Ok(Self::Data),
             0x04 => Ok(Self::Poll),
             0x05 => Ok(Self::Close),
+            0x06 => Ok(Self::DataMore),
             _ => Err(ProtoError::InvalidFrameType(v)),
         }
     }
