@@ -25,6 +25,7 @@ pub struct DnsQuery {
     pub qtype: u16,
     pub qclass: u16,
     pub edns_udp_size: u16,
+    pub opt_rdata: Vec<u8>,
 }
 
 impl DnsQuery {
@@ -56,6 +57,7 @@ impl DnsQuery {
 
         // Check additional section for EDNS0 OPT record
         let mut edns_udp_size = 512u16;
+        let mut opt_rdata = Vec::new();
         if arcount > 0 {
             // Best-effort scan for OPT RR
             for _ in 0..arcount {
@@ -73,6 +75,10 @@ impl DnsQuery {
                 let rdlen = u16::from_be_bytes([buf[after_name + 8], buf[after_name + 9]]) as usize;
                 if rr_type == QTYPE_OPT {
                     edns_udp_size = rr_class.max(512).min(4096);
+                    let rdata_start = after_name + 10;
+                    if rdata_start + rdlen <= buf.len() && rdlen > 0 {
+                        opt_rdata = buf[rdata_start..rdata_start + rdlen].to_vec();
+                    }
                 }
                 pos = after_name + 10 + rdlen;
             }
@@ -86,6 +92,7 @@ impl DnsQuery {
             qtype,
             qclass,
             edns_udp_size,
+            opt_rdata,
         })
     }
 

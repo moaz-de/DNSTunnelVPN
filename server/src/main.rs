@@ -32,6 +32,7 @@ struct Session {
     reassembler: Mutex<Reassembler>,
     downstream_q: Mutex<VecDeque<InnerSegment>>,
     downstream_notify: Notify,
+    push_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
     s2c_seq: AtomicU32,
     s2c_pkt_id: AtomicU16,
     last_seen: Mutex<Instant>,
@@ -96,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
             .tun_name(&tun_name)
             .address(Ipv4Addr::new(10, 66, 0, 1))
             .netmask(Ipv4Addr::new(255, 255, 255, 0))
-            .mtu(680)
+            .mtu(1280)
             .up();
         #[cfg(target_os = "linux")]
         config.platform_config(|p| {
@@ -105,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
 
         let dev = tun::create_as_async(&config)?;
         let (mut tun_reader, mut tun_writer) = tokio::io::split(dev);
-        info!("TUN interface {} up at 10.66.0.1/24 (MTU 680)", tun_name);
+        info!("TUN interface {} up at 10.66.0.1/24 (MTU 1280)", tun_name);
 
         // Writer task: decrypted client IPv4 packets -> tun0
         tokio::spawn(async move {
@@ -133,6 +134,50 @@ async fn main() -> anyhow::Result<()> {
                                 debug!("TUN->S2C: {}B for session {:08x}", n, sid);
                                 let pkt_id = sess.s2c_pkt_id.fetch_add(1, Ordering::Relaxed);
                                 let packed = compress_packet(pkt);
+                                // If Direct Push TCP stream is active, push 1-shot DNS TXT immediately!
+                                let push_opt = sess.push_tx.lock().await.clone();
+                                if let Some(ptx) = push_opt {
+                                    let seg = InnerSegment {
+                                        ack_seq: 0,
+                                        pkt_id,
+                                        frag_idx: 0,
+                                        frag_total: 1,
+                                        data: packed,
+                                    };
+                                    let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
+                                    let mut resp_frame = TunnelFrame {
+                                        version: PROTO_VERSION,
+                                        frame_type: FrameType::Data,
+                                        session_id: sess.id,
+                                        seq: s2c_seq,
+                                        payload: vec![],
+                                    };
+                                    if let Ok(ct) = aead_encrypt(
+                                        &sess.keys.s2c_key,
+                                        DIR_S2C,
+                                        s2c_seq,
+                                        &resp_frame.header_bytes(),
+                                        &seg.encode(),
+                                    ) {
+                                        resp_frame.payload = ct;
+                                        let txt = encode_txt_payload(&resp_frame.encode());
+                                        let dummy_q = DnsQuery {
+                                            id: 0,
+                                            flags: 0x0100,
+                                            qname_raw: b"\x01p\x00".to_vec(),
+                                            qname_labels: vec!["p".into()],
+                                            qtype: QTYPE_TXT,
+                                            qclass: 1,
+                                            edns_udp_size: 4096,
+                                            opt_rdata: vec![],
+                                        };
+                                        let dns_resp = dummy_q.build_txt_response(&txt);
+                                        if ptx.try_send(dns_resp).is_err() {
+                                            *sess.push_tx.lock().await = None;
+                                        }
+                                        continue;
+                                    }
+                                }
                                 let segs = fragment_packet(pkt_id, 0, &packed, MAX_DOWNSTREAM_FRAG);
                                 let mut q = sess.downstream_q.lock().await;
                                 if q.len() < 256 {
@@ -237,6 +282,20 @@ async fn main() -> anyhow::Result<()> {
 async fn handle_tcp_client(state: Arc<ServerState>, stream: TcpStream, peer: std::net::SocketAddr) {
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
+    let (push_tx, mut push_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(512);
+    let w_push = writer.clone();
+    tokio::spawn(async move {
+        while let Some(resp) = push_rx.recv().await {
+            if resp.len() <= u16::MAX as usize {
+                let rlen = (resp.len() as u16).to_be_bytes();
+                let mut guard = w_push.lock().await;
+                if guard.write_all(&rlen).await.is_err() || guard.write_all(&resp).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
     let mut len_buf = [0u8; 2];
     loop {
         if reader.read_exact(&mut len_buf).await.is_err() {
@@ -252,8 +311,9 @@ async fn handle_tcp_client(state: Arc<ServerState>, stream: TcpStream, peer: std
         }
         let st = state.clone();
         let w = writer.clone();
+        let ptx = push_tx.clone();
         tokio::spawn(async move {
-            if let Some(resp) = handle_dns_packet(&st, &pkt, peer).await {
+            if let Some(resp) = handle_dns_packet_with_push(&st, &pkt, peer, Some(ptx)).await {
                 if resp.len() <= u16::MAX as usize {
                     let rlen = (resp.len() as u16).to_be_bytes();
                     let mut guard = w.lock().await;
@@ -267,17 +327,31 @@ async fn handle_tcp_client(state: Arc<ServerState>, stream: TcpStream, peer: std
 }
 
 async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::SocketAddr) -> Option<Vec<u8>> {
+    handle_dns_packet_with_push(state, raw, peer, None).await
+}
+
+async fn handle_dns_packet_with_push(
+    state: &ServerState,
+    raw: &[u8],
+    peer: std::net::SocketAddr,
+    push_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+) -> Option<Vec<u8>> {
     let query = DnsQuery::parse(raw).ok()?;
     if query.qtype != QTYPE_TXT {
         debug!("Non-TXT query qtype={} from {}", query.qtype, peer);
         return Some(query.build_error_response(3)); // NXDOMAIN for non-TXT
     }
 
-    let frame_bytes = match decode_qname(&query.qname_labels, &state.tunnel_domain) {
-        Ok(b) => b,
-        Err(e) => {
-            warn!("QNAME decode failed from {} ({:?}): {}", peer, query.qname_labels, e);
-            return Some(query.build_error_response(3));
+    let is_opt_direct = !query.opt_rdata.is_empty();
+    let frame_bytes = if is_opt_direct {
+        query.opt_rdata.clone()
+    } else {
+        match decode_qname(&query.qname_labels, &state.tunnel_domain) {
+            Ok(b) => b,
+            Err(e) => {
+                warn!("QNAME decode failed from {} ({:?}): {}", peer, query.qname_labels, e);
+                return Some(query.build_error_response(3));
+            }
         }
     };
     let frame = match TunnelFrame::decode(&frame_bytes) {
@@ -307,6 +381,7 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::Sock
                         reassembler: Mutex::new(Reassembler::new()),
                         downstream_q: Mutex::new(VecDeque::new()),
                         downstream_notify: Notify::new(),
+                        push_tx: Mutex::new(None),
                         s2c_seq: AtomicU32::new(1),
                         s2c_pkt_id: AtomicU16::new(1),
                         last_seen: Mutex::new(Instant::now()),
@@ -369,6 +444,12 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::Sock
                 }
             }
 
+            if is_opt_direct {
+                if let Some(ptx) = push_tx {
+                    *sess.push_tx.lock().await = Some(ptx);
+                }
+                return None; // Direct push mode: no empty POLL response needed
+            }
             // Pop next downstream segment; for empty POLL, long-poll up to 400ms for instant push
             let (next_seg, has_more) = {
                 let mut q = sess.downstream_q.lock().await;

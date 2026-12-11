@@ -45,6 +45,7 @@ fun VpnScreen() {
     var domain by remember { mutableStateOf("t.cybertik.net") }
     var psk by remember { mutableStateOf("dnstunnel-test-psk") }
     var useTcp by remember { mutableStateOf(true) }
+    var directFast by remember { mutableStateOf(false) }
 
     fun launchVpnService() {
         val intent = Intent(context, DnsVpnService::class.java).apply {
@@ -54,6 +55,7 @@ fun VpnScreen() {
             putExtra(DnsVpnService.EXTRA_DOMAIN, domain.trim())
             putExtra(DnsVpnService.EXTRA_PSK, psk)
             putExtra(DnsVpnService.EXTRA_USE_TCP, useTcp)
+            putExtra(DnsVpnService.EXTRA_DIRECT_FAST, directFast)
         }
         context.startForegroundService(intent)
     }
@@ -172,6 +174,18 @@ fun VpnScreen() {
                 checked = useTcp,
                 onCheckedChange = { useTcp = it },
                 enabled = !isConnectedOrConnecting
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Direct Fast Mode (for 163.245.221.126)", fontSize = 14.sp)
+            Switch(
+                checked = directFast,
+                onCheckedChange = { directFast = it },
+                enabled = !isConnectedOrConnecting && useTcp
             )
         }
     }

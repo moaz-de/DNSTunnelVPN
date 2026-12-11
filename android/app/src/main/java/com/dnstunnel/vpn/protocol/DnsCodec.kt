@@ -8,8 +8,8 @@ object DnsCodec {
     const val QTYPE_OPT: Int = 41
     const val QCLASS_IN: Int = 1
 
-    fun buildTxtQuery(txId: Int, qname: String): ByteArray {
-        val out = ByteArrayOutputStream(256)
+    fun buildTxtQuery(txId: Int, qname: String, optRdata: ByteArray = ByteArray(0)): ByteArray {
+        val out = ByteArrayOutputStream(256 + optRdata.size)
         // Header (12 bytes)
         out.write((txId shr 8) and 0xFF)
         out.write(txId and 0xFF)
@@ -32,12 +32,15 @@ object DnsCodec {
         out.write(0x00); out.write(QTYPE_TXT)
         out.write(0x00); out.write(QCLASS_IN)
 
-        // Additional: EDNS0 OPT (root, type 41, UDP size 1232)
+        // Additional: EDNS0 OPT (root, type 41, UDP size 4096)
         out.write(0x00)
         out.write(0x00); out.write(QTYPE_OPT)
-        out.write((1232 shr 8) and 0xFF); out.write(1232 and 0xFF)
+        out.write((4096 shr 8) and 0xFF); out.write(4096 and 0xFF)
         out.write(0); out.write(0); out.write(0); out.write(0)
-        out.write(0); out.write(0) // RDLEN=0
+        out.write((optRdata.size shr 8) and 0xFF); out.write(optRdata.size and 0xFF)
+        if (optRdata.isNotEmpty()) {
+            out.write(optRdata)
+        }
 
         return out.toByteArray()
     }

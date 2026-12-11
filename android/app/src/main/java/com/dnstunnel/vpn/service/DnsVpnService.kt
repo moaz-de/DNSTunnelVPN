@@ -51,6 +51,7 @@ class DnsVpnService : VpnService() {
         const val EXTRA_DOMAIN = "domain"
         const val EXTRA_PSK = "psk"
         const val EXTRA_USE_TCP = "use_tcp"
+        const val EXTRA_DIRECT_FAST = "direct_fast"
         private const val CHANNEL_ID = "dns_tunnel_vpn"
         private const val NOTIF_ID = 101
 
@@ -76,20 +77,21 @@ class DnsVpnService : VpnService() {
                 val domain = intent.getStringExtra(EXTRA_DOMAIN) ?: "t.cybertik.net"
                 val psk = intent.getStringExtra(EXTRA_PSK) ?: "dnstunnel-test-psk"
                 val useTcp = intent.getBooleanExtra(EXTRA_USE_TCP, true)
+                val directFast = intent.getBooleanExtra(EXTRA_DIRECT_FAST, false) && useTcp
                 startForeground(NOTIF_ID, buildNotification("Connecting..."))
-                startTunnel(serverIp, serverPort, domain, psk, useTcp)
+                startTunnel(serverIp, serverPort, domain, psk, useTcp, directFast)
             }
         }
         return START_STICKY
     }
 
-    private fun startTunnel(serverIp: String, serverPort: Int, domain: String, pskStr: String, useTcp: Boolean) {
+    private fun startTunnel(serverIp: String, serverPort: Int, domain: String, pskStr: String, useTcp: Boolean, directFast: Boolean) {
         vpnJob?.cancel()
         vpnJob = scope.launch {
             _status.value = VpnStatus.Connecting
             try {
                 val serverAddr = InetAddress.getByName(serverIp)
-                val tcpPoolSize = if (useTcp) 4 else 1
+                val tcpPoolSize = if (useTcp && !directFast) 4 else 1
 
                 class TcpSlot {
                     val connLock = Any()
@@ -247,7 +249,7 @@ class DnsVpnService : VpnService() {
                     .addAddress(assignedIpStr, 24)
                     .addRoute("0.0.0.0", 0)
                     .addDnsServer("8.8.8.8")
-                    .setMtu(680)
+                    .setMtu(if (directFast) 1280 else 680)
                 val pfd = builder.establish() ?: throw IllegalStateException("TUN establish() returned null")
                 tunFd = pfd
 
@@ -267,9 +269,14 @@ class DnsVpnService : VpnService() {
                 val inFlightPolls = AtomicInteger(0)
 
                 fun sendDns(frame: TunnelProto.TunnelFrame) {
-                    val nonce = Integer.toHexString(txId.getAndIncrement() and 0xFFFF)
-                    val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
-                    val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
+                    val frameBytes = frame.encode()
+                    val dnsReq = if (directFast) {
+                        DnsCodec.buildTxtQuery(txId.getAndIncrement(), "d.$domain", frameBytes)
+                    } else {
+                        val nonce = Integer.toHexString(txId.getAndIncrement() and 0xFFFF)
+                        val q = TunnelProto.encodeQname(frameBytes, nonce, domain)
+                        DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
+                    }
                     try {
                         sendRaw(dnsReq)
                     } catch (_: Exception) {
@@ -372,8 +379,13 @@ class DnsVpnService : VpnService() {
                     })
                 }
 
-                // 4. Windowed downstream long-poll coroutine (multi-connection)
+                // 4. Windowed downstream long-poll coroutine (disabled in Direct Fast Mode)
                 val pollJob = launch {
+                    if (directFast) {
+                        // Register TCP push stream once; server pushes all packets immediately
+                        sendOnePoll()
+                        return@launch
+                    }
                     while (isActive) {
                         val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2000L) 6 else 2
                         if (inFlightPolls.get() < maxInFlight) {
@@ -385,8 +397,9 @@ class DnsVpnService : VpnService() {
                     }
                 }
 
-                // 5. Upstream TUN read loop (compressed + pipelined across TCP pool)
+                // 5. Upstream TUN read loop (compressed + pipelined)
                 val buf = ByteArray(2048)
+                val maxFrag = if (directFast) 1400 else 95
                 while (isActive) {
                     val n = tunIn.read(buf)
                     if (n <= 0) continue
@@ -397,7 +410,7 @@ class DnsVpnService : VpnService() {
 
                     val packed = TunnelProto.compressPacket(ipPkt)
                     val pid = pktIdGen.getAndIncrement().toShort()
-                    val frags = TunnelProto.fragmentPacket(pid, 0, packed, 95)
+                    val frags = TunnelProto.fragmentPacket(pid, 0, packed, maxFrag)
                     for ((idx, seg) in frags.withIndex()) {
                         val seq = c2sSeq.getAndIncrement()
                         val hdrFrame = TunnelProto.TunnelFrame(
