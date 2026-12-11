@@ -31,6 +31,7 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -266,7 +267,16 @@ class DnsVpnService : VpnService() {
                 val sendLock = Any()
                 val lastDataAtMs = AtomicLong(System.currentTimeMillis())
 
-                val inFlightPolls = AtomicInteger(0)
+                val pendingPollTimes = ConcurrentLinkedQueue<Long>()
+
+                fun activePollCount(): Int {
+                    val cutoff = System.currentTimeMillis() - 600L
+                    while (true) {
+                        val head = pendingPollTimes.peek() ?: break
+                        if (head < cutoff) pendingPollTimes.poll() else break
+                    }
+                    return pendingPollTimes.size
+                }
 
                 fun sendDns(frame: TunnelProto.TunnelFrame) {
                     val frameBytes = frame.encode()
@@ -280,7 +290,7 @@ class DnsVpnService : VpnService() {
                     try {
                         sendRaw(dnsReq)
                     } catch (_: Exception) {
-                        // Ignore transient slot reset; other pool slots continue
+                        pendingPollTimes.clear()
                     }
                 }
 
@@ -299,7 +309,7 @@ class DnsVpnService : VpnService() {
                         pollFrame.headerBytes(),
                         ByteArray(0)
                     )
-                    inFlightPolls.incrementAndGet()
+                    pendingPollTimes.add(System.currentTimeMillis())
                     sendDns(pollFrame.copy(payload = ct))
                 }
 
@@ -317,9 +327,9 @@ class DnsVpnService : VpnService() {
                         downFrame.payload
                     ) ?: return
                     if (downFrame.frameType == TunnelProto.TYPE_POLL) {
-                        inFlightPolls.updateAndGet { maxOf(0, it - 1) }
+                        pendingPollTimes.poll()
                     } else if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && plain.isNotEmpty()) {
-                        inFlightPolls.updateAndGet { maxOf(0, it - 1) }
+                        pendingPollTimes.poll()
                         lastDataAtMs.set(System.currentTimeMillis())
                         val seg = TunnelProto.InnerSegment.decode(plain) ?: return
                         val packedPkt = synchronized(reassemblerLock) { reassembler.push(seg) }
@@ -331,9 +341,7 @@ class DnsVpnService : VpnService() {
                             bytesDown += fullPkt.size
                             _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                         }
-                        if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && directFast && inFlightPolls.get() < 8) {
-                            sendOnePoll()
-                        } else if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 14) {
+                        if ((downFrame.frameType == TunnelProto.TYPE_DATA_MORE || directFast) && activePollCount() < 8) {
                             sendOnePoll()
                         }
                     }
@@ -386,7 +394,7 @@ class DnsVpnService : VpnService() {
                     if (directFast) {
                         // Keep 8 matched DNS query tickets ready on the server so port-53 DPI passes every push 1:1
                         while (isActive) {
-                            if (inFlightPolls.get() < 8) {
+                            if (activePollCount() < 8) {
                                 sendOnePoll()
                                 delay(5L)
                             } else {
@@ -396,8 +404,8 @@ class DnsVpnService : VpnService() {
                         return@launch
                     }
                     while (isActive) {
-                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2500L) 4 else 1
-                        if (inFlightPolls.get() < maxInFlight) {
+                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2500L) 4 else 2
+                        if (activePollCount() < maxInFlight) {
                             sendOnePoll()
                             delay(5L)
                         } else {
