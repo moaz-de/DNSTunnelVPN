@@ -85,12 +85,11 @@ class DnsVpnService : VpnService() {
                 if (!protect(sock)) {
                     throw IllegalStateException("VpnService.protect() failed")
                 }
-                sock.soTimeout = 5000
+                sock.soTimeout = 3000
                 val serverAddr = InetAddress.getByName(serverIp)
-                sock.connect(serverAddr, serverPort)
                 udpSocket = sock
 
-                // 1. Handshake
+                // 1. Handshake (up to 3 attempts)
                 val psk = pskStr.toByteArray(Charsets.UTF_8)
                 val eph = TunnelCrypto.generateEphemeral()
                 val nowSec = System.currentTimeMillis() / 1000L
@@ -109,13 +108,22 @@ class DnsVpnService : VpnService() {
                     payload = initPayload
                 )
                 val txId = AtomicInteger(1)
-                val qname = TunnelProto.encodeQname(initFrame.encode(), "h0", domain)
-                val queryBytes = DnsCodec.buildTxtQuery(txId.getAndIncrement(), qname)
-                sock.send(DatagramPacket(queryBytes, queryBytes.size))
-
                 val recvBuf = ByteArray(2048)
                 val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
-                sock.receive(recvPkt)
+                var handshakeOk = false
+                for (attempt in 0 until 3) {
+                    val qname = TunnelProto.encodeQname(initFrame.encode(), "h$attempt", domain)
+                    val queryBytes = DnsCodec.buildTxtQuery(txId.getAndIncrement(), qname)
+                    sock.send(DatagramPacket(queryBytes, queryBytes.size, serverAddr, serverPort))
+                    try {
+                        sock.receive(recvPkt)
+                        handshakeOk = true
+                        break
+                    } catch (_: java.net.SocketTimeoutException) {
+                        if (attempt == 2) throw IllegalStateException("Handshake timed out (3 attempts)")
+                    }
+                }
+                if (!handshakeOk) throw IllegalStateException("Handshake failed")
 
                 val txtBytes = DnsCodec.parseTxtResponse(recvBuf.copyOf(recvPkt.length))
                     ?: throw IllegalStateException("Handshake rejected by server")
@@ -167,7 +175,7 @@ class DnsVpnService : VpnService() {
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
                     val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
                     synchronized(sendLock) {
-                        sock.send(DatagramPacket(dnsReq, dnsReq.size))
+                        sock.send(DatagramPacket(dnsReq, dnsReq.size, serverAddr, serverPort))
                     }
                 }
 

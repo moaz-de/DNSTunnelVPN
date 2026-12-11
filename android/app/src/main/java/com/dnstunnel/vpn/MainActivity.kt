@@ -40,9 +40,9 @@ fun VpnScreen() {
     val context = LocalContext.current
     val status by DnsVpnService.status.collectAsState()
 
-    var serverIp by remember { mutableStateOf("10.0.2.2") }
-    var serverPort by remember { mutableStateOf("5353") }
-    var domain by remember { mutableStateOf("t.example.com") }
+    var serverIp by remember { mutableStateOf("8.8.8.8") }
+    var serverPort by remember { mutableStateOf("53") }
+    var domain by remember { mutableStateOf("t.cybertik.net") }
     var psk by remember { mutableStateOf("dnstunnel-test-psk") }
 
     fun launchVpnService() {
