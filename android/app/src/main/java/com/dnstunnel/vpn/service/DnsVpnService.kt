@@ -28,6 +28,7 @@ import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 sealed class VpnStatus {
     data object Disconnected : VpnStatus()
@@ -159,7 +160,7 @@ class DnsVpnService : VpnService() {
                 val pktIdGen = AtomicInteger(1)
                 val reassembler = TunnelProto.Reassembler()
                 val sendLock = Any()
-                @Volatile var lastDataAtMs = System.currentTimeMillis()
+                val lastDataAtMs = AtomicLong(System.currentTimeMillis())
 
                 fun sendDns(frame: TunnelProto.TunnelFrame) {
                     val nonce = Integer.toHexString(txId.get() and 0xFFFF)
@@ -194,7 +195,7 @@ class DnsVpnService : VpnService() {
                             downFrame.payload
                         ) ?: continue
                         if (downFrame.frameType == TunnelProto.TYPE_DATA && plain.isNotEmpty()) {
-                            lastDataAtMs = System.currentTimeMillis()
+                            lastDataAtMs.set(System.currentTimeMillis())
                             val seg = TunnelProto.InnerSegment.decode(plain) ?: continue
                             val fullPkt = reassembler.push(seg)
                             if (fullPkt != null) {
@@ -226,7 +227,7 @@ class DnsVpnService : VpnService() {
                             ByteArray(0)
                         )
                         sendDns(pollFrame.copy(payload = ct))
-                        val active = (System.currentTimeMillis() - lastDataAtMs) < 1500L
+                        val active = (System.currentTimeMillis() - lastDataAtMs.get()) < 1500L
                         delay(if (active) 25L else 150L)
                     }
                 }
@@ -236,7 +237,7 @@ class DnsVpnService : VpnService() {
                 while (isActive) {
                     val n = tunIn.read(buf)
                     if (n <= 0) continue
-                    lastDataAtMs = System.currentTimeMillis()
+                    lastDataAtMs.set(System.currentTimeMillis())
                     val ipPkt = buf.copyOf(n)
                     bytesUp += n
                     _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
