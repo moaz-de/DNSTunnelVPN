@@ -333,7 +333,7 @@ class DnsVpnService : VpnService() {
                         }
                         if ((downFrame.frameType == TunnelProto.TYPE_DATA || downFrame.frameType == TunnelProto.TYPE_DATA_MORE) && directFast && inFlightPolls.get() < 8) {
                             sendOnePoll()
-                        } else if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 8) {
+                        } else if (downFrame.frameType == TunnelProto.TYPE_DATA_MORE && inFlightPolls.get() < 14) {
                             sendOnePoll()
                         }
                     }
@@ -396,12 +396,12 @@ class DnsVpnService : VpnService() {
                         return@launch
                     }
                     while (isActive) {
-                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2000L) 6 else 2
+                        val maxInFlight = if ((System.currentTimeMillis() - lastDataAtMs.get()) < 2500L) 12 else 3
                         if (inFlightPolls.get() < maxInFlight) {
                             sendOnePoll()
-                            delay(10L)
+                            delay(3L)
                         } else {
-                            delay(25L)
+                            delay(15L)
                         }
                     }
                 }

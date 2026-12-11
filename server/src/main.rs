@@ -196,8 +196,8 @@ async fn main() -> anyhow::Result<()> {
                                 if q.len() < 256 {
                                     for s in segs {
                                         q.push_back(s);
+                                        sess.downstream_notify.notify_one();
                                     }
-                                    sess.downstream_notify.notify_waiters();
                                 }
                             }
                         }

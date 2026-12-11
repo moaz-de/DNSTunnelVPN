@@ -40,7 +40,7 @@ fun VpnScreen() {
     val context = LocalContext.current
     val status by DnsVpnService.status.collectAsState()
 
-    var serverIp by remember { mutableStateOf("8.8.8.8") }
+    var serverIp by remember { mutableStateOf("163.245.221.126") }
     var serverPort by remember { mutableStateOf("53") }
     var domain by remember { mutableStateOf("t.cybertik.net") }
     var psk by remember { mutableStateOf("dnstunnel-test-psk") }
@@ -181,7 +181,7 @@ fun VpnScreen() {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("Direct Fast Mode (for 163.245.221.126)", fontSize = 14.sp)
+            Text("Direct OPT Mode (Port 5354 only)", fontSize = 14.sp)
             Switch(
                 checked = directFast,
                 onCheckedChange = { directFast = it },
