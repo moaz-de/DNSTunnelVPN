@@ -44,14 +44,16 @@ fun VpnScreen() {
     var serverPort by remember { mutableStateOf("53") }
     var domain by remember { mutableStateOf("t.cybertik.net") }
     var psk by remember { mutableStateOf("dnstunnel-test-psk") }
+    var useTcp by remember { mutableStateOf(true) }
 
     fun launchVpnService() {
         val intent = Intent(context, DnsVpnService::class.java).apply {
             action = DnsVpnService.ACTION_CONNECT
             putExtra(DnsVpnService.EXTRA_SERVER_IP, serverIp.trim())
-            putExtra(DnsVpnService.EXTRA_SERVER_PORT, serverPort.toIntOrNull() ?: 5353)
+            putExtra(DnsVpnService.EXTRA_SERVER_PORT, serverPort.toIntOrNull() ?: 53)
             putExtra(DnsVpnService.EXTRA_DOMAIN, domain.trim())
             putExtra(DnsVpnService.EXTRA_PSK, psk)
+            putExtra(DnsVpnService.EXTRA_USE_TCP, useTcp)
         }
         context.startForegroundService(intent)
     }
@@ -159,5 +161,18 @@ fun VpnScreen() {
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Use DNS-over-TCP (53/tcp)", fontSize = 14.sp)
+            Switch(
+                checked = useTcp,
+                onCheckedChange = { useTcp = it },
+                enabled = !isConnectedOrConnecting
+            )
+        }
     }
 }

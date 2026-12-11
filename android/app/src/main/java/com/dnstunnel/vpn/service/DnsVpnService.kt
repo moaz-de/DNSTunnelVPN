@@ -20,11 +20,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicInteger
@@ -46,6 +50,7 @@ class DnsVpnService : VpnService() {
         const val EXTRA_SERVER_PORT = "server_port"
         const val EXTRA_DOMAIN = "domain"
         const val EXTRA_PSK = "psk"
+        const val EXTRA_USE_TCP = "use_tcp"
         private const val CHANNEL_ID = "dns_tunnel_vpn"
         private const val NOTIF_ID = 101
 
@@ -57,6 +62,7 @@ class DnsVpnService : VpnService() {
     private var vpnJob: Job? = null
     private var tunFd: ParcelFileDescriptor? = null
     private var udpSocket: DatagramSocket? = null
+    private var tcpSocket: Socket? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -67,27 +73,67 @@ class DnsVpnService : VpnService() {
             ACTION_CONNECT -> {
                 val serverIp = intent.getStringExtra(EXTRA_SERVER_IP) ?: "10.0.2.2"
                 val serverPort = intent.getIntExtra(EXTRA_SERVER_PORT, 5353)
-                val domain = intent.getStringExtra(EXTRA_DOMAIN) ?: "t.example.com"
+                val domain = intent.getStringExtra(EXTRA_DOMAIN) ?: "t.cybertik.net"
                 val psk = intent.getStringExtra(EXTRA_PSK) ?: "dnstunnel-test-psk"
+                val useTcp = intent.getBooleanExtra(EXTRA_USE_TCP, true)
                 startForeground(NOTIF_ID, buildNotification("Connecting..."))
-                startTunnel(serverIp, serverPort, domain, psk)
+                startTunnel(serverIp, serverPort, domain, psk, useTcp)
             }
         }
         return START_STICKY
     }
 
-    private fun startTunnel(serverIp: String, serverPort: Int, domain: String, pskStr: String) {
+    private fun startTunnel(serverIp: String, serverPort: Int, domain: String, pskStr: String, useTcp: Boolean) {
         vpnJob?.cancel()
         vpnJob = scope.launch {
             _status.value = VpnStatus.Connecting
             try {
-                val sock = DatagramSocket()
-                if (!protect(sock)) {
-                    throw IllegalStateException("VpnService.protect() failed")
-                }
-                sock.soTimeout = 3000
                 val serverAddr = InetAddress.getByName(serverIp)
-                udpSocket = sock
+                val sendRaw: (ByteArray) -> Unit
+                val recvRaw: () -> ByteArray
+                val setTimeout: (Int) -> Unit
+
+                if (useTcp) {
+                    val sock = Socket()
+                    if (!protect(sock)) {
+                        throw IllegalStateException("VpnService.protect() failed")
+                    }
+                    sock.tcpNoDelay = true
+                    sock.soTimeout = 5000
+                    sock.connect(InetSocketAddress(serverAddr, serverPort), 5000)
+                    tcpSocket = sock
+                    val tcpIn = DataInputStream(sock.getInputStream())
+                    val tcpOut = DataOutputStream(sock.getOutputStream())
+                    sendRaw = { data ->
+                        tcpOut.writeShort(data.size)
+                        tcpOut.write(data)
+                        tcpOut.flush()
+                    }
+                    recvRaw = {
+                        val len = tcpIn.readUnsignedShort()
+                        val buf = ByteArray(len)
+                        tcpIn.readFully(buf)
+                        buf
+                    }
+                    setTimeout = { ms -> sock.soTimeout = ms }
+                } else {
+                    val sock = DatagramSocket()
+                    if (!protect(sock)) {
+                        throw IllegalStateException("VpnService.protect() failed")
+                    }
+                    sock.soTimeout = 3000
+                    udpSocket = sock
+                    val rBuf = ByteArray(2048)
+                    val rPkt = DatagramPacket(rBuf, rBuf.size)
+                    sendRaw = { data ->
+                        sock.send(DatagramPacket(data, data.size, serverAddr, serverPort))
+                    }
+                    recvRaw = {
+                        sock.receive(rPkt)
+                        rBuf.copyOf(rPkt.length)
+                    }
+                    setTimeout = { ms -> sock.soTimeout = ms }
+                }
 
                 // 1. Handshake (up to 3 attempts)
                 val psk = pskStr.toByteArray(Charsets.UTF_8)
@@ -108,24 +154,21 @@ class DnsVpnService : VpnService() {
                     payload = initPayload
                 )
                 val txId = AtomicInteger(1)
-                val recvBuf = ByteArray(2048)
-                val recvPkt = DatagramPacket(recvBuf, recvBuf.size)
-                var handshakeOk = false
+                var handshakeResp: ByteArray? = null
                 for (attempt in 0 until 3) {
                     val qname = TunnelProto.encodeQname(initFrame.encode(), "h$attempt", domain)
                     val queryBytes = DnsCodec.buildTxtQuery(txId.getAndIncrement(), qname)
-                    sock.send(DatagramPacket(queryBytes, queryBytes.size, serverAddr, serverPort))
+                    sendRaw(queryBytes)
                     try {
-                        sock.receive(recvPkt)
-                        handshakeOk = true
+                        handshakeResp = recvRaw()
                         break
                     } catch (_: java.net.SocketTimeoutException) {
                         if (attempt == 2) throw IllegalStateException("Handshake timed out (3 attempts)")
                     }
                 }
-                if (!handshakeOk) throw IllegalStateException("Handshake failed")
+                val hsBytes = handshakeResp ?: throw IllegalStateException("Handshake failed")
 
-                val txtBytes = DnsCodec.parseTxtResponse(recvBuf.copyOf(recvPkt.length))
+                val txtBytes = DnsCodec.parseTxtResponse(hsBytes)
                     ?: throw IllegalStateException("Handshake rejected by server")
                 val respBytes = TunnelProto.decodeTxtPayload(txtBytes)
                     ?: throw IllegalStateException("Invalid handshake TXT encoding")
@@ -175,23 +218,20 @@ class DnsVpnService : VpnService() {
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
                     val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
                     synchronized(sendLock) {
-                        sock.send(DatagramPacket(dnsReq, dnsReq.size, serverAddr, serverPort))
+                        sendRaw(dnsReq)
                     }
                 }
 
                 // 3. Dedicated full-duplex DNS receiver coroutine (pipelined)
-                sock.soTimeout = 0 // non-blocking wait in dedicated receiver thread
+                setTimeout(0) // non-blocking wait in dedicated receiver thread
                 val recvJob = launch {
-                    val rBuf = ByteArray(2048)
-                    val rPkt = DatagramPacket(rBuf, rBuf.size)
                     while (isActive) {
-                        try {
-                            sock.receive(rPkt)
+                        val respData = try {
+                            recvRaw()
                         } catch (_: Exception) {
                             if (!isActive) break
                             continue
                         }
-                        val respData = rBuf.copyOf(rPkt.length)
                         val txt = DnsCodec.parseTxtResponse(respData) ?: continue
                         val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: continue
                         val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: continue
@@ -286,6 +326,8 @@ class DnsVpnService : VpnService() {
         vpnJob = null
         try { udpSocket?.close() } catch (_: Exception) {}
         udpSocket = null
+        try { tcpSocket?.close() } catch (_: Exception) {}
+        tcpSocket = null
         try { tunFd?.close() } catch (_: Exception) {}
         tunFd = null
         _status.value = VpnStatus.Disconnected

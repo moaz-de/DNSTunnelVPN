@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -175,18 +175,21 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let mut sockets = Vec::new();
+    let mut udp_sockets = Vec::new();
+    let mut tcp_listeners = Vec::new();
     for addr in dns_bind.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
         let sock = Arc::new(UdpSocket::bind(addr).await?);
+        let tcp = TcpListener::bind(addr).await?;
         info!(
-            "DNS Tunnel Server listening on udp://{} for domain *.{}",
+            "DNS Tunnel Server listening on udp+tcp://{} for domain *.{}",
             addr, tunnel_domain
         );
-        sockets.push(sock);
+        udp_sockets.push(sock);
+        tcp_listeners.push(tcp);
     }
 
     let mut handles = Vec::new();
-    for socket in sockets {
+    for socket in udp_sockets {
         let st = state.clone();
         handles.push(tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -207,10 +210,57 @@ async fn main() -> anyhow::Result<()> {
             }
         }));
     }
+    for listener in tcp_listeners {
+        let st = state.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let Ok((stream, peer)) = listener.accept().await else {
+                    continue;
+                };
+                let _ = stream.set_nodelay(true);
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    handle_tcp_client(st2, stream, peer).await;
+                });
+            }
+        }));
+    }
     for h in handles {
         let _ = h.await;
     }
     Ok(())
+}
+
+async fn handle_tcp_client(state: Arc<ServerState>, stream: TcpStream, peer: std::net::SocketAddr) {
+    let (mut reader, writer) = stream.into_split();
+    let writer = Arc::new(Mutex::new(writer));
+    let mut len_buf = [0u8; 2];
+    loop {
+        if reader.read_exact(&mut len_buf).await.is_err() {
+            break;
+        }
+        let msg_len = u16::from_be_bytes(len_buf) as usize;
+        if msg_len < 12 || msg_len > 4096 {
+            break;
+        }
+        let mut pkt = vec![0u8; msg_len];
+        if reader.read_exact(&mut pkt).await.is_err() {
+            break;
+        }
+        let st = state.clone();
+        let w = writer.clone();
+        tokio::spawn(async move {
+            if let Some(resp) = handle_dns_packet(&st, &pkt, peer).await {
+                if resp.len() <= u16::MAX as usize {
+                    let rlen = (resp.len() as u16).to_be_bytes();
+                    let mut guard = w.lock().await;
+                    if guard.write_all(&rlen).await.is_ok() {
+                        let _ = guard.write_all(&resp).await;
+                    }
+                }
+            }
+        });
+    }
 }
 
 async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::SocketAddr) -> Option<Vec<u8>> {
