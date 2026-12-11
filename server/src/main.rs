@@ -21,7 +21,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-const MAX_DOWNSTREAM_FRAG: usize = 480;
+const MAX_DOWNSTREAM_FRAG: usize = 800;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Session {
@@ -129,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
                         let dst_ip: [u8; 4] = pkt[16..20].try_into().unwrap();
                         if let Some(sid) = state_tun.ip_to_session.get(&dst_ip).map(|v| *v) {
                             if let Some(sess) = state_tun.sessions.get(&sid).map(|v| v.clone()) {
+                                debug!("TUN->S2C: {}B for session {:08x}", n, sid);
                                 let pkt_id = sess.s2c_pkt_id.fetch_add(1, Ordering::Relaxed);
                                 let segs = fragment_packet(pkt_id, 0, pkt, MAX_DOWNSTREAM_FRAG);
                                 let mut q = sess.downstream_q.lock().await;
@@ -174,39 +175,64 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    let socket = Arc::new(UdpSocket::bind(&dns_bind).await?);
-    info!(
-        "DNS Tunnel Server listening on udp://{} for domain *.{}",
-        dns_bind, tunnel_domain
-    );
-
-    let mut buf = vec![0u8; 4096];
-    loop {
-        let (len, peer) = socket.recv_from(&mut buf).await?;
-        let pkt = buf[..len].to_vec();
-        let sock = socket.clone();
-        let st = state.clone();
-        tokio::spawn(async move {
-            if let Some(resp) = handle_dns_packet(&st, &pkt).await {
-                if let Err(e) = sock.send_to(&resp, peer).await {
-                    debug!("UDP send error to {}: {}", peer, e);
-                }
-            }
-        });
+    let mut sockets = Vec::new();
+    for addr in dns_bind.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let sock = Arc::new(UdpSocket::bind(addr).await?);
+        info!(
+            "DNS Tunnel Server listening on udp://{} for domain *.{}",
+            addr, tunnel_domain
+        );
+        sockets.push(sock);
     }
+
+    let mut handles = Vec::new();
+    for socket in sockets {
+        let st = state.clone();
+        handles.push(tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
+                    continue;
+                };
+                let pkt = buf[..len].to_vec();
+                let sock = socket.clone();
+                let st2 = st.clone();
+                tokio::spawn(async move {
+                    if let Some(resp) = handle_dns_packet(&st2, &pkt, peer).await {
+                        if let Err(e) = sock.send_to(&resp, peer).await {
+                            debug!("UDP send error to {}: {}", peer, e);
+                        }
+                    }
+                });
+            }
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(())
 }
 
-async fn handle_dns_packet(state: &ServerState, raw: &[u8]) -> Option<Vec<u8>> {
+async fn handle_dns_packet(state: &ServerState, raw: &[u8], peer: std::net::SocketAddr) -> Option<Vec<u8>> {
     let query = DnsQuery::parse(raw).ok()?;
     if query.qtype != QTYPE_TXT {
+        debug!("Non-TXT query qtype={} from {}", query.qtype, peer);
         return Some(query.build_error_response(3)); // NXDOMAIN for non-TXT
     }
 
-    let Ok(frame_bytes) = decode_qname(&query.qname_labels, &state.tunnel_domain) else {
-        return Some(query.build_error_response(3));
+    let frame_bytes = match decode_qname(&query.qname_labels, &state.tunnel_domain) {
+        Ok(b) => b,
+        Err(e) => {
+            warn!("QNAME decode failed from {} ({:?}): {}", peer, query.qname_labels, e);
+            return Some(query.build_error_response(3));
+        }
     };
-    let Ok(frame) = TunnelFrame::decode(&frame_bytes) else {
-        return Some(query.build_error_response(1)); // FORMERR
+    let frame = match TunnelFrame::decode(&frame_bytes) {
+        Ok(f) => f,
+        Err(e) => {
+            warn!("Frame decode failed from {}: {}", peer, e);
+            return Some(query.build_error_response(1)); // FORMERR
+        }
     };
 
     match frame.frame_type {
@@ -278,6 +304,7 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8]) -> Option<Vec<u8>> {
                     if let Some(ip_pkt) = completed {
                         // Validate IPv4 & anti-spoofing source IP
                         if ip_pkt.len() >= 20 && (ip_pkt[0] >> 4) == 4 && ip_pkt[12..16] == sess.assigned_ip {
+                            debug!("C2S->TUN: {}B from {:08x}", ip_pkt.len(), sess.id);
                             if let Some(tx) = &state.tun_tx {
                                 let _ = tx.try_send(ip_pkt);
                             }
@@ -289,7 +316,10 @@ async fn handle_dns_packet(state: &ServerState, raw: &[u8]) -> Option<Vec<u8>> {
             // Pop next downstream segment (if any) and send encrypted TXT response
             let next_seg = sess.downstream_q.lock().await.pop_front();
             let (resp_type, plain_resp) = match next_seg {
-                Some(seg) => (FrameType::Data, seg.encode()),
+                Some(seg) => {
+                    debug!("Sending S2C DATA seg pkt_id={} frag={}/{} len={} to {:08x}", seg.pkt_id, seg.frag_idx + 1, seg.frag_total, seg.data.len(), sess.id);
+                    (FrameType::Data, seg.encode())
+                }
                 None => (FrameType::Poll, vec![]),
             };
             let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
@@ -372,7 +402,8 @@ mod tests {
             payload: init_payload,
         };
         let qname = encode_qname(&init_frame.encode(), "n1", &domain);
-        let dns_resp = handle_dns_packet(&state, &build_dns_txt_query(1, &qname))
+        let peer = "127.0.0.1:12345".parse().unwrap();
+        let dns_resp = handle_dns_packet(&state, &build_dns_txt_query(1, &qname), peer)
             .await
             .expect("handshake response");
         let txt_bytes = parse_txt_response(&dns_resp).expect("txt");
@@ -406,7 +437,7 @@ mod tests {
         };
         data_frame.payload = aead_encrypt(&keys.c2s_key, DIR_C2S, 1, &data_frame.header_bytes(), &seg.encode()).unwrap();
         let data_qname = encode_qname(&data_frame.encode(), "n2", &domain);
-        let data_resp = handle_dns_packet(&state, &build_dns_txt_query(2, &data_qname))
+        let data_resp = handle_dns_packet(&state, &build_dns_txt_query(2, &data_qname), peer)
             .await
             .expect("data response");
         assert!(!parse_txt_response(&data_resp).unwrap().is_empty());

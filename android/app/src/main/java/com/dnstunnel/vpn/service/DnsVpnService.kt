@@ -84,7 +84,7 @@ class DnsVpnService : VpnService() {
                 if (!protect(sock)) {
                     throw IllegalStateException("VpnService.protect() failed")
                 }
-                sock.soTimeout = 3000
+                sock.soTimeout = 1500
                 val serverAddr = InetAddress.getByName(serverIp)
                 sock.connect(serverAddr, serverPort)
                 udpSocket = sock
@@ -160,8 +160,8 @@ class DnsVpnService : VpnService() {
                 val reassembler = TunnelProto.Reassembler()
                 val sockLock = Any()
 
-                fun exchangeDns(frame: TunnelProto.TunnelFrame) {
-                    val nonce = Integer.toHexString(txId.get())
+                fun exchangeDns(frame: TunnelProto.TunnelFrame): Boolean {
+                    val nonce = Integer.toHexString(txId.get() and 0xFFF)
                     val q = TunnelProto.encodeQname(frame.encode(), nonce, domain)
                     val dnsReq = DnsCodec.buildTxtQuery(txId.getAndIncrement(), q)
                     val respData: ByteArray? = synchronized(sockLock) {
@@ -176,18 +176,18 @@ class DnsVpnService : VpnService() {
                         }
                     }
                     if (respData != null) {
-                        val txt = DnsCodec.parseTxtResponse(respData) ?: return
-                        val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: return
-                        val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: return
+                        val txt = DnsCodec.parseTxtResponse(respData) ?: return false
+                        val rawFrame = TunnelProto.decodeTxtPayload(txt) ?: return false
+                        val downFrame = TunnelProto.TunnelFrame.decode(rawFrame) ?: return false
                         val plain = TunnelCrypto.aeadDecrypt(
                             keys.s2cKey,
                             TunnelCrypto.DIR_S2C,
                             downFrame.seq,
                             downFrame.headerBytes(),
                             downFrame.payload
-                        ) ?: return
+                        ) ?: return false
                         if (downFrame.frameType == TunnelProto.TYPE_DATA && plain.isNotEmpty()) {
-                            val seg = TunnelProto.InnerSegment.decode(plain) ?: return
+                            val seg = TunnelProto.InnerSegment.decode(plain) ?: return true
                             val fullPkt = reassembler.push(seg)
                             if (fullPkt != null) {
                                 synchronized(tunOut) {
@@ -196,13 +196,15 @@ class DnsVpnService : VpnService() {
                                 bytesDown += fullPkt.size
                                 _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
                             }
+                            return true
                         }
                     }
+                    return false
                 }
 
                 // 3. Downstream adaptive polling loop
                 val pollJob = launch {
-                    var idleDelay = 40L
+                    var idleDelay = 20L
                     while (isActive) {
                         val seq = c2sSeq.getAndIncrement()
                         val pollFrame = TunnelProto.TunnelFrame(
@@ -218,10 +220,13 @@ class DnsVpnService : VpnService() {
                             pollFrame.headerBytes(),
                             ByteArray(0)
                         )
-                        val prevDown = bytesDown
-                        exchangeDns(pollFrame.copy(payload = ct))
-                        idleDelay = if (bytesDown > prevDown) 20L else minOf(idleDelay * 2, 400L)
+                        val gotData = exchangeDns(pollFrame.copy(payload = ct))
+                        if (gotData) {
+                            idleDelay = 15L
+                            continue // Drain downstream queue immediately without sleeping
+                        }
                         delay(idleDelay)
+                        idleDelay = minOf(idleDelay * 2, 100L)
                     }
                 }
 
@@ -235,7 +240,7 @@ class DnsVpnService : VpnService() {
                     _status.value = VpnStatus.Connected(assignedIpStr, bytesUp, bytesDown)
 
                     val pid = pktIdGen.getAndIncrement().toShort()
-                    val frags = TunnelProto.fragmentPacket(pid, 0, ipPkt, 60)
+                    val frags = TunnelProto.fragmentPacket(pid, 0, ipPkt, 95)
                     for (seg in frags) {
                         val seq = c2sSeq.getAndIncrement()
                         val hdrFrame = TunnelProto.TunnelFrame(
