@@ -30,6 +30,13 @@ struct DirectPush {
     tickets: VecDeque<(u16, Vec<u8>)>,
 }
 
+struct UnackedEntry {
+    first_sent: Instant,
+    last_sent: Instant,
+    retries: u8,
+    seg: InnerSegment,
+}
+
 struct Session {
     id: u32,
     assigned_ip: [u8; 4],
@@ -38,7 +45,7 @@ struct Session {
     reassembler: Mutex<Reassembler>,
     c2s_rx_ack: Mutex<RxAckTracker>,
     downstream_q: Mutex<VecDeque<InnerSegment>>,
-    unacked_s2c: Mutex<BTreeMap<u32, (Instant, InnerSegment)>>,
+    unacked_s2c: Mutex<BTreeMap<u32, UnackedEntry>>,
     downstream_notify: Notify,
     push_state: Mutex<Option<DirectPush>>,
     s2c_seq: AtomicU32,
@@ -47,7 +54,7 @@ struct Session {
     last_seen: Mutex<Instant>,
 }
 
-fn apply_s2c_ack(unacked: &mut BTreeMap<u32, (Instant, InnerSegment)>, ack_seq: u32, ack_bits: u32) {
+fn apply_s2c_ack(unacked: &mut BTreeMap<u32, UnackedEntry>, ack_seq: u32, ack_bits: u32) {
     unacked.retain(|&seq, _| {
         if seq <= ack_seq {
             return false;
@@ -62,25 +69,41 @@ fn apply_s2c_ack(unacked: &mut BTreeMap<u32, (Instant, InnerSegment)>, ack_seq: 
 
 fn pop_or_retransmit(
     q: &mut VecDeque<InnerSegment>,
-    unacked: &mut BTreeMap<u32, (Instant, InnerSegment)>,
+    unacked: &mut BTreeMap<u32, UnackedEntry>,
 ) -> (Option<InnerSegment>, bool) {
     let now = Instant::now();
-    // Fast-retransmit or RTO-retransmit oldest timed-out unacked segment
-    if let Some((&seq, (sent_at, seg))) = unacked.iter().next() {
+    // Evict stale entries that exceeded 3 retries or 1.5s so head-of-line never stalls
+    unacked.retain(|_, e| e.retries < 3 && now.duration_since(e.first_sent) < Duration::from_millis(1500));
+
+    if let Some((&seq, entry)) = unacked.iter().next() {
         let highest_unacked = *unacked.keys().next_back().unwrap_or(&seq);
-        if now.duration_since(*sent_at) >= ARQ_RTO || (highest_unacked > seq + 2 && now.duration_since(*sent_at) >= Duration::from_millis(120)) {
-            let seg_clone = seg.clone();
-            if let Some(entry) = unacked.get_mut(&seq) {
-                entry.0 = now;
+        if now.duration_since(entry.last_sent) >= ARQ_RTO
+            || (highest_unacked > seq + 2 && now.duration_since(entry.last_sent) >= Duration::from_millis(120))
+        {
+            let seg_clone = entry.seg.clone();
+            if let Some(e) = unacked.get_mut(&seq) {
+                e.last_sent = now;
+                e.retries = e.retries.saturating_add(1);
             }
             return (Some(seg_clone), !q.is_empty());
         }
     }
-    if unacked.len() < 28 {
-        if let Some(seg) = q.pop_front() {
-            unacked.insert(seg.data_seq, (now, seg.clone()));
-            return (Some(seg), !q.is_empty());
+    if unacked.len() >= 28 {
+        if let Some(&oldest_k) = unacked.keys().next() {
+            unacked.remove(&oldest_k);
         }
+    }
+    if let Some(seg) = q.pop_front() {
+        unacked.insert(
+            seg.data_seq,
+            UnackedEntry {
+                first_sent: now,
+                last_sent: now,
+                retries: 0,
+                seg: seg.clone(),
+            },
+        );
+        return (Some(seg), !q.is_empty());
     }
     (None, false)
 }

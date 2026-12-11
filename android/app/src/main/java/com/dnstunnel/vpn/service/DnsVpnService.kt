@@ -300,10 +300,11 @@ class DnsVpnService : VpnService() {
                     }
                 }
 
+                data class C2sUnacked(val firstSent: Long, var lastSent: Long, var retries: Int, val seg: TunnelProto.InnerSegment)
                 val s2cRxAck = TunnelProto.RxAckTracker()
                 val rxAckLock = Any()
                 val c2sDataSeq = AtomicInteger(1)
-                val unackedC2s = TreeMap<Int, Pair<Long, TunnelProto.InnerSegment>>()
+                val unackedC2s = TreeMap<Int, C2sUnacked>()
                 val unackedLock = Any()
 
                 fun applyC2sAck(ackSeq: Int, ackBits: Int) {
@@ -477,12 +478,14 @@ class DnsVpnService : VpnService() {
                         val toResend = ArrayList<TunnelProto.InnerSegment>()
                         val now = System.currentTimeMillis()
                         synchronized(unackedLock) {
+                            unackedC2s.entries.removeIf { it.value.retries >= 3 || (now - it.value.firstSent) > 1500L }
                             val highest = unackedC2s.keys.lastOrNull() ?: 0
                             for ((k, entry) in unackedC2s) {
-                                val age = now - entry.first
+                                val age = now - entry.lastSent
                                 if (age >= 350L || (highest > k + 2 && age >= 120L)) {
-                                    toResend.add(entry.second)
-                                    unackedC2s[k] = now to entry.second
+                                    toResend.add(entry.seg)
+                                    entry.lastSent = now
+                                    entry.retries++
                                     if (toResend.size >= 4) break
                                 }
                             }
@@ -512,14 +515,19 @@ class DnsVpnService : VpnService() {
                         val dseq = c2sDataSeq.getAndIncrement()
                         val seg = baseSeg.copy(dataSeq = dseq)
                         if (!directFast) {
+                            val now = System.currentTimeMillis()
                             synchronized(unackedLock) {
-                                if (unackedC2s.size < 32) {
-                                    unackedC2s[dseq] = System.currentTimeMillis() to seg
+                                if (unackedC2s.size >= 28) {
+                                    unackedC2s.firstEntry()?.let { unackedC2s.remove(it.key) }
                                 }
+                                unackedC2s[dseq] = C2sUnacked(now, now, 0, seg)
                             }
                         }
                         sendDataSegment(seg)
                         if (idx > 0 && idx % 6 == 0) delay(2L)
+                    }
+                    if (!directFast && activePollCount() < 2) {
+                        sendOnePoll()
                     }
                 }
                 arqJob.cancel()

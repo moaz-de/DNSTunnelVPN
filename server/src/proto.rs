@@ -256,9 +256,18 @@ impl RxAckTracker {
         if seq == 0 || seq <= self.cum_ack {
             return false;
         }
-        let diff = seq - self.cum_ack;
+        let mut diff = seq - self.cum_ack;
         if diff > 32 {
-            return false;
+            // Slide window forward so stale lost packets never lock up newer traffic
+            let advance = diff - 32;
+            if advance >= 32 {
+                self.cum_ack = seq - 32;
+                self.sack_bits = 0;
+            } else {
+                self.cum_ack += advance;
+                self.sack_bits >>= advance;
+            }
+            diff = seq - self.cum_ack;
         }
         let bit = 1u32 << (diff - 1);
         if (self.sack_bits & bit) != 0 {
@@ -434,6 +443,9 @@ mod tests {
         assert!(!rx.mark_received(3)); // duplicate
         assert!(rx.mark_received(2)); // fills gap -> advances to 3!
         assert_eq!((rx.cum_ack, rx.sack_bits), (3, 0));
+        // Jump >32 ahead: must slide window and accept rather than deadlocking
+        assert!(rx.mark_received(50));
+        assert_eq!(rx.cum_ack, 18);
     }
 
     #[test]

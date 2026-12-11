@@ -45,6 +45,8 @@ class TunnelProtoTest {
         assertTrue(rx.markReceived(2))
         assertEquals(3, rx.cumAck)
         assertEquals(0, rx.sackBits)
+        assertTrue(rx.markReceived(50))
+        assertEquals(18, rx.cumAck)
     }
 
     @Test

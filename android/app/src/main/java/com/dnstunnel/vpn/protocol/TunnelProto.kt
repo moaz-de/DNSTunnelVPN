@@ -124,8 +124,18 @@ object TunnelProto {
 
         fun markReceived(seq: Int): Boolean {
             if (seq <= 0 || seq <= cumAck) return false
-            val diff = seq - cumAck
-            if (diff > 32) return false
+            var diff = seq - cumAck
+            if (diff > 32) {
+                val advance = diff - 32
+                if (advance >= 32) {
+                    cumAck = seq - 32
+                    sackBits = 0
+                } else {
+                    cumAck += advance
+                    sackBits = sackBits ushr advance
+                }
+                diff = seq - cumAck
+            }
             val bit = 1 shl (diff - 1)
             if ((sackBits and bit) != 0) return false
             sackBits = sackBits or bit
