@@ -142,7 +142,7 @@ async fn main() -> anyhow::Result<()> {
                                         pkt_id,
                                         frag_idx: 0,
                                         frag_total: 1,
-                                        data: packed,
+                                        data: packed.clone(),
                                     };
                                     let s2c_seq = sess.s2c_seq.fetch_add(1, Ordering::Relaxed);
                                     let mut resp_frame = TunnelFrame {
